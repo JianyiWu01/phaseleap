@@ -1,0 +1,10 @@
+{
+  "id": "phaseleap",
+  "prefix": "team-",
+  "mainBranch": "main",
+  "remote": "origin",
+  "protectedBranches": ["main", "master"],
+  "hooksPath": ".githooks",
+  "deployRefPrefixes": ["deploy-"],
+  "fetchStaleHours": 24
+}

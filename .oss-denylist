@@ -1,0 +1,19 @@
+# PhaseLeap - open-source denylist TEMPLATE.
+#
+# Keep this committed file comment-only. A public list of real names (even hashed) can be reversed and
+# points straight back at its author; the self-test fails if this file contains any non-comment line.
+#
+# Put your real terms in .oss-denylist.local next to this file. It is git-ignored and never scanned itself.
+# Format of .oss-denylist.local: plain text, one term per line, '#' starts a comment, blank lines ignored.
+# Each term is matched case-insensitively as a substring of every line and every file path in the repo.
+#
+# Example .oss-denylist.local:
+#   # company and product names
+#   example-corp
+#   project-codename
+#   # people and customers
+#   jane-doe
+#   customer-name
+#   # internal repositories and hosts
+#   internal-repo-name
+#   build-host-01

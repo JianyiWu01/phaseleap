@@ -1,0 +1,10 @@
+.DS_Store
+Thumbs.db
+*.log
+*.local.md
+*.local.json
+.env
+.env.*
+node_modules/
+tmp/
+.oss-denylist.local

@@ -1,0 +1,722 @@
+#!/usr/bin/env node
+// Self-test suite for PhaseLeap:
+//   1) Open-source guard: structural leak patterns (user-profile paths, IPs, private keys, emails, token shapes)
+//      + optional local plain-text denylist (.oss-denylist.local, git-ignored) over every file and file path;
+//      the committed .oss-denylist must stay a comment-only template
+//   2) Line-ending check (install.sh / *.mjs must be pure LF)
+//   3) Config: defaults file matches built-in defaults, validation, installer rejects bad config
+//   4) Installer: strict args, dry-run, idempotency, upgrade-overwrite, CODEX_HOME, Cursor .mdc, --uninstall,
+//      custom config (id / prefix renaming)
+//   5) git-guard.mjs dual protocol: bypass / false-positive matrix + real-repo push target resolution + custom config
+//   6) session-preflight.mjs: unborn repo, detached HEAD, hooksPath variants, behind remote, stale FETCH_HEAD, custom config
+// Everything runs inside a temp HOME with an isolated git config; nothing outside the temp dir is touched.
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { CONFIG_ENV, DEFAULTS, validateConfig } from '../hooks/phaseleap-config.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+const BEGIN = `<!-- ${DEFAULTS.id}:begin -->`;
+const PB_DIR = `.${DEFAULTS.id}`;
+
+let passed = 0;
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+  passed++;
+}
+const toPosix = (p) => p.replace(/\\/g, '/');
+
+function walkFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 1) Open-source guard
+// ---------------------------------------------------------------------------
+const DENYLIST_TEMPLATE = '.oss-denylist';
+const LOCAL_DENYLIST = '.oss-denylist.local';
+
+const activeLines = (text) =>
+  text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('#'));
+
+// Real terms live only in the git-ignored local file; returns null when it does not exist.
+function loadLocalDenylist() {
+  const local = path.join(REPO_ROOT, LOCAL_DENYLIST);
+  if (!fs.existsSync(local)) return null;
+  return [...new Set(activeLines(fs.readFileSync(local, 'utf8')).map((s) => s.toLowerCase()))];
+}
+
+function denylistHits(text, terms) {
+  const lower = text.toLowerCase();
+  return terms.filter((term) => lower.includes(term));
+}
+
+function testOpenSourceGuard() {
+  const files = walkFiles(REPO_ROOT).filter((f) => path.basename(f) !== LOCAL_DENYLIST);
+  const rules = [
+    { name: 'Windows user-profile path', re: /[A-Za-z]:[\\/]+Users[\\/]/i },
+    { name: 'macOS user path', re: /\/Users\/[A-Za-z0-9._-]+\// },
+    { name: 'Linux home path', re: /\/home\/[A-Za-z0-9._-]+\// },
+    { name: 'IPv4 address', re: /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/ },
+    { name: 'Private key header', re: /BEGIN [A-Z ]*PRIVATE KEY/ },
+    { name: 'Credentials file reference', re: /\.credentials\.json/ },
+    { name: 'Email address', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
+    { name: 'Token-looking secret', re: /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/ },
+    { name: 'Section reference into an external CONTRIBUTING', re: /CONTRIBUTING(?:\.md)?\s*§/ },
+  ];
+  // The committed template must never carry real terms again (hashed or not).
+  const template = path.join(REPO_ROOT, DENYLIST_TEMPLATE);
+  assert(fs.existsSync(template), `${DENYLIST_TEMPLATE} template missing`);
+  const templateActive = activeLines(fs.readFileSync(template, 'utf8'));
+  assert(templateActive.length === 0, `${DENYLIST_TEMPLATE} must be comment-only; move real terms to ${LOCAL_DENYLIST}: ${templateActive.join(', ')}`);
+  const ignored = activeLines(fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8'));
+  assert(ignored.includes(LOCAL_DENYLIST), `${LOCAL_DENYLIST} must be listed in .gitignore`);
+  const terms = loadLocalDenylist();
+  const scanTerms = terms || [];
+  const hits = [];
+  for (const file of files) {
+    const rel = toPosix(path.relative(REPO_ROOT, file));
+    for (const term of denylistHits(rel, scanTerms)) hits.push(`${rel} [local denylist term in file path: ${term}]`);
+    const text = fs.readFileSync(file, 'utf8');
+    const lines = text.split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      for (const rule of rules) {
+        if (rule.re.test(line)) hits.push(`${rel}:${idx + 1} [${rule.name}] ${line.trim()}`);
+      }
+      for (const term of denylistHits(line, scanTerms)) hits.push(`${rel}:${idx + 1} [local denylist term: ${term}] ${line.trim()}`);
+    });
+  }
+  assert(hits.length === 0, `Open-source guard failed:\n${hits.join('\n')}`);
+  // Community files: reports go through the host's private channel, no personal contact details.
+  const coc = fs.readFileSync(path.join(REPO_ROOT, 'CODE_OF_CONDUCT.md'), 'utf8');
+  assert(/Contributor Covenant, version 2\.1/.test(coc), 'CODE_OF_CONDUCT.md must adopt Contributor Covenant 2.1');
+  const sec = fs.readFileSync(path.join(REPO_ROOT, 'SECURITY.md'), 'utf8');
+  assert(/private vulnerability reporting/i.test(sec), 'SECURITY.md must point to private vulnerability reporting');
+  // The scanner itself must work: a listed term hits case-insensitively, a near miss does not.
+  assert(denylistHits('x PROBE-Term y', ['probe-term']).length === 1 && denylistHits('x probe term y', ['probe-term']).length === 0, 'denylist scanner self-check failed');
+  if (terms) {
+    console.log(`[PASS] Open-source guard (${files.length} files x ${rules.length} patterns + ${terms.length} local denylist terms, 0 leaks)`);
+  } else {
+    console.log(`[PASS] Open-source guard (${files.length} files x ${rules.length} patterns, 0 leaks)`);
+    console.log(`[INFO] No ${LOCAL_DENYLIST} found: only generic leak shapes were scanned. Put the names you must never publish in ${LOCAL_DENYLIST} (git-ignored, one term per line).`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2) Line endings
+// ---------------------------------------------------------------------------
+function testLineEndings() {
+  const targets = [path.join(REPO_ROOT, 'install.sh'), ...walkFiles(REPO_ROOT).filter((f) => f.endsWith('.mjs'))];
+  for (const f of targets) {
+    assert(!fs.readFileSync(f).includes(0x0d), `${path.relative(REPO_ROOT, f)} contains CR (CRLF); must be pure LF`);
+  }
+  console.log(`[PASS] LF line endings (install.sh + ${targets.length - 1} .mjs)`);
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox helpers
+// ---------------------------------------------------------------------------
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'phaseleap-test-'));
+const gitCfg = path.join(tmpRoot, 'gitconfig');
+fs.writeFileSync(gitCfg, '[user]\n\tname = phaseleap-test\n\temail = test\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = master\n');
+
+function sandboxEnv(home, extra = {}) {
+  const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: gitCfg, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
+  delete env.CODEX_HOME;
+  delete env[CONFIG_ENV];
+  return { ...env, ...extra };
+}
+
+function run(args, { home, cwd, input, extraEnv } = {}) {
+  return spawnSync(process.execPath, args, {
+    cwd: cwd || tmpRoot,
+    input,
+    encoding: 'utf8',
+    env: sandboxEnv(home || tmpRoot, extraEnv),
+  });
+}
+
+function git(cwd, ...args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: sandboxEnv(tmpRoot) });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed in ${cwd}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+function snapshot(dir) {
+  const out = {};
+  for (const f of walkFiles(dir)) out[toPosix(path.relative(dir, f))] = fs.readFileSync(f, 'utf8');
+  return out;
+}
+
+// Custom config used by the installer / git-guard / preflight customisation tests.
+const CUSTOM = {
+  id: 'acme-kit',
+  prefix: 'acme-',
+  mainBranch: 'trunk',
+  remote: 'origin',
+  protectedBranches: ['trunk', 'release/*'],
+  hooksPath: '.husky',
+  deployRefPrefixes: ['ship-'],
+  fetchStaleHours: 2,
+};
+const customCfgFile = path.join(tmpRoot, 'custom.config.json');
+fs.writeFileSync(customCfgFile, JSON.stringify(CUSTOM, null, 2));
+
+// ---------------------------------------------------------------------------
+// 3) Config
+// ---------------------------------------------------------------------------
+function testConfig() {
+  const shipped = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'phaseleap.config.json'), 'utf8'));
+  assert(JSON.stringify(shipped) === JSON.stringify({ ...DEFAULTS }), 'phaseleap.config.json must equal the built-in DEFAULTS');
+  assert(validateConfig(shipped).length === 0, 'shipped config must validate');
+  assert(validateConfig(CUSTOM).length === 0, `custom test config must validate: ${validateConfig(CUSTOM)}`);
+  const bad = [{ prefix: '' }, { id: 'Bad Id' }, { protectedBranches: 'main' }, { fetchStaleHours: 0 }, { typo: 1 }, { hooksPath: 'a b' }];
+  for (const b of bad) assert(validateConfig(b).length > 0, `config ${JSON.stringify(b)} must be rejected`);
+
+  const installer = path.join(REPO_ROOT, 'scripts', 'install-core.mjs');
+  const home = path.join(tmpRoot, 'cfg-home');
+  fs.mkdirSync(home);
+  const badFile = path.join(tmpRoot, 'bad.config.json');
+  fs.writeFileSync(badFile, JSON.stringify({ prefix: '' }));
+  let r = run([installer, '--home', home, '--config', badFile], { home });
+  assert(r.status === 2 && /prefix/.test(r.stderr), `installer must reject empty prefix: ${r.status} ${r.stderr}`);
+  fs.writeFileSync(badFile, '{not json');
+  r = run([installer, '--home', home, '--config', badFile], { home });
+  assert(r.status === 2, 'installer must reject unparsable config');
+  r = run([installer, '--home', home, '--config', path.join(tmpRoot, 'missing.json')], { home });
+  assert(r.status === 2, 'installer must reject a missing --config file');
+  assert(walkFiles(home).length === 0, 'config errors must not write files');
+  console.log('[PASS] Config: shipped file == defaults, validation rejects bad values, installer refuses bad config');
+}
+
+// ---------------------------------------------------------------------------
+// 4) Installer
+// ---------------------------------------------------------------------------
+function testInstaller() {
+  // Use a copy of the repo as the installer source so we can simulate an upstream upgrade.
+  const src = path.join(tmpRoot, 'src');
+  fs.cpSync(REPO_ROOT, src, { recursive: true, filter: (p) => !p.includes(`${path.sep}.git${path.sep}`) && !p.endsWith(`${path.sep}.git`) && !p.endsWith(LOCAL_DENYLIST) });
+  const installer = path.join(src, 'scripts', 'install-core.mjs');
+  const home = path.join(tmpRoot, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const pb = path.join(home, PB_DIR);
+  const inst = (args, extraEnv) => run([installer, '--home', home, ...args], { home, extraEnv });
+
+  // --- strict args
+  let r = inst(['--dryrun']);
+  assert(r.status !== 0 && /unknown argument/.test(r.stderr), `unknown arg should fail: ${r.status} ${r.stderr}`);
+  r = inst(['--client']);
+  assert(r.status !== 0 && /missing value/.test(r.stderr), `--client without value should fail: ${r.stderr}`);
+  r = inst(['--client', 'vscode']);
+  assert(r.status !== 0, 'unknown client should fail');
+  assert(walkFiles(home).length === 0, 'arg errors must not write files');
+
+  // --- seed user's own config (must survive install + uninstall)
+  const userClaudeMd = '# my rules\n- keep me\n';
+  const userSettings = {
+    model: 'user-choice',
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node ~/.claude/scripts/git-guard.mjs' }] }] },
+  };
+  fs.mkdirSync(path.join(home, '.claude', 'commands'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), userClaudeMd);
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify(userSettings, null, 2));
+  fs.writeFileSync(path.join(home, '.claude', 'commands', 'commit.md'), 'user own commit command\n');
+  fs.mkdirSync(path.join(pb, 'local'), { recursive: true });
+  fs.writeFileSync(path.join(pb, 'local', 'lessons.local.md'), 'personal lesson\n');
+  const seeded = snapshot(home);
+
+  // --- dry-run writes nothing
+  r = inst(['--client', 'all', '--dry-run']);
+  assert(r.status === 0, `dry-run failed: ${r.stderr}`);
+  assert(JSON.stringify(snapshot(home)) === JSON.stringify(seeded), 'dry-run modified files');
+
+  // --- install twice (idempotent)
+  r = inst(['--client', 'all']);
+  assert(r.status === 0, `first install failed: ${r.stderr || r.stdout}`);
+  const bakCount = () => walkFiles(home).filter((f) => /\.bak-\d{8}-\d{6}(-\d+)?$/.test(f)).length;
+  const baks1 = bakCount();
+  const afterFirst = snapshot(home);
+  r = inst(['--client', 'all']);
+  assert(r.status === 0, `second install failed: ${r.stderr}`);
+  assert(!/\[(UPDATE|CREATE|BACKUP|COPY)\]/.test(r.stdout), `second install not idempotent:\n${r.stdout}`);
+  assert(bakCount() === baks1, 'idempotent run created extra backups');
+  const s2 = snapshot(home);
+  delete s2[`${PB_DIR}/.manifest.json`];
+  const s1 = { ...afterFirst };
+  delete s1[`${PB_DIR}/.manifest.json`];
+  assert(JSON.stringify(s1) === JSON.stringify(s2), 'second install changed files');
+
+  // Installed config
+  const installedCfg = JSON.parse(fs.readFileSync(path.join(pb, 'phaseleap.config.json'), 'utf8'));
+  assert(JSON.stringify(installedCfg) === JSON.stringify({ ...DEFAULTS }), 'installed phaseleap.config.json must equal the resolved config');
+
+  // Claude
+  const claudeMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
+  assert(claudeMd.startsWith(userClaudeMd), 'user CLAUDE.md content lost');
+  assert(claudeMd.split(BEGIN).length === 2, 'CLAUDE.md block duplicated');
+  assert(claudeMd.includes(`@~/${PB_DIR}/rules/GLOBAL_RULES.md`), `Claude import must use @~/${PB_DIR}`);
+  const settings = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
+  assert(settings.model === 'user-choice', 'user settings key lost');
+  const pre = settings.hooks.PreToolUse.flatMap((g) => g.hooks.map((h) => h.command));
+  assert(pre.includes('node ~/.claude/scripts/git-guard.mjs'), 'user same-name git-guard hook lost');
+  assert(pre.filter((c) => c.includes(`${PB_DIR}/hooks/git-guard.mjs`)).length === 1, 'managed git-guard hook missing/duplicated (same-name personal hook must not block it)');
+  const ss = settings.hooks.SessionStart.filter((g) => g.hooks.some((h) => h.command.includes(`${PB_DIR}/hooks/`)));
+  assert(ss.length === 1 && ss[0].matcher.split('|').includes('compact'), 'SessionStart matcher must include compact');
+  assert(fs.readFileSync(path.join(home, '.claude', 'commands', 'commit.md'), 'utf8') === 'user own commit command\n', 'user commit.md overwritten');
+  for (const f of ['commands/team-commit.md', 'commands/team-commit-push-pr.md', 'agents/team-code-reviewer.md', 'skills/team-pg-rules/SKILL.md']) {
+    assert(fs.existsSync(path.join(home, '.claude', f)), `Claude ${f} missing`);
+  }
+  // Antigravity
+  const agyDir = path.join(home, '.gemini', 'config', 'plugins', DEFAULTS.id);
+  const agyHooks = JSON.parse(fs.readFileSync(path.join(agyDir, 'hooks.json'), 'utf8'));
+  assert(Array.isArray(agyHooks['git-guard']?.PreToolUse?.[0]?.hooks), 'AGY PreToolUse must stay grouped');
+  assert(agyHooks['session-preflight']?.SessionStart?.[0]?.command, 'AGY SessionStart must stay flat');
+  assert(JSON.parse(fs.readFileSync(path.join(agyDir, 'plugin.json'), 'utf8')).name === DEFAULTS.id, 'AGY plugin name must be the config id');
+  assert(!fs.readFileSync(path.join(agyDir, 'rules', 'AGENTS.md'), 'utf8').includes('__PHASELEAP_HOME__'), 'AGY placeholder not replaced');
+  for (const f of ['scripts/git-guard.mjs', 'scripts/session-preflight.mjs', 'scripts/phaseleap-config.mjs', 'phaseleap.config.json']) {
+    assert(fs.existsSync(path.join(agyDir, f)), `AGY plugin ${f} missing`);
+  }
+  const skillsJson = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'skills.json'), 'utf8'));
+  assert(skillsJson.entries.length === 1 && skillsJson.entries[0].path === toPosix(path.join(pb, 'workflows', 'skills')), `skills.json path must follow --home: ${JSON.stringify(skillsJson)}`);
+  // Codex (CODEX_HOME unset -> <home>/.codex)
+  const codexMd = fs.readFileSync(path.join(home, '.codex', 'AGENTS.md'), 'utf8');
+  assert(codexMd.split(BEGIN).length === 2 && codexMd.includes('git add -A'), 'Codex AGENTS.md must inline rules once');
+  assert(!fs.existsSync(path.join(home, '.agents', 'AGENTS.md')), 'Codex rules must not go to ~/.agents/AGENTS.md');
+  assert(fs.existsSync(path.join(home, '.agents', 'skills', 'team-pg-rules', 'SKILL.md')), 'Codex skill missing');
+  // Cursor
+  const mdc = fs.readFileSync(path.join(pb, 'cursor', `${DEFAULTS.id}.mdc`), 'utf8');
+  assert(mdc.includes('alwaysApply: true') && mdc.includes('git add -A'), 'Cursor .mdc must inline core rules');
+  for (const bad of [toPosix(home), home, toPosix(tmpRoot), '/Users/', '/home/']) assert(!mdc.includes(bad), `Cursor .mdc leaks path ${bad}`);
+  assert(!/[A-Za-z]:[\\/]/.test(mdc), 'Cursor .mdc contains a drive-letter absolute path');
+  console.log('[PASS] Installer: strict args, dry-run, 2x idempotent, namespacing, config/hooks/skills/Codex/Cursor placement');
+
+  // --- CODEX_HOME honoured
+  const customCodex = path.join(tmpRoot, 'custom-codex-home');
+  r = inst(['--client', 'codex'], { CODEX_HOME: customCodex });
+  assert(r.status === 0, `codex install with CODEX_HOME failed: ${r.stderr}`);
+  assert(fs.readFileSync(path.join(customCodex, 'AGENTS.md'), 'utf8').includes(BEGIN), 'CODEX_HOME/AGENTS.md not written');
+  r = inst(['--client', 'codex', '--uninstall'], { CODEX_HOME: customCodex });
+  assert(r.status === 0 && !fs.existsSync(path.join(customCodex, 'AGENTS.md')), 'codex uninstall under CODEX_HOME failed');
+  r = inst(['--client', 'codex']);
+  assert(r.status === 0, 'codex reinstall failed');
+  console.log('[PASS] Codex writes $CODEX_HOME/AGENTS.md (default ~/.codex)');
+
+  // --- upgrade: tamper installed copies + change upstream source, rerun -> everything refreshed
+  fs.writeFileSync(path.join(home, '.claude', 'commands', 'team-commit.md'), 'tampered\n');
+  fs.writeFileSync(path.join(pb, 'rules', 'stale-old-file.md'), 'stale\n');
+  const tamperedMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').replace('## PhaseLeap', '## OLD BLOCK BODY');
+  fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), tamperedMd);
+  const st = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
+  for (const g of st.hooks.SessionStart) {
+    if (g.hooks.some((h) => h.command.includes(`${PB_DIR}/hooks/`))) {
+      g.matcher = 'startup|resume|clear';
+      g.hooks[0].command = `node "${toPosix(pb)}/hooks/session-preflight.mjs"`;
+    }
+  }
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify(st, null, 2));
+  const marker = `UPGRADE-MARKER-${Date.now()}`;
+  fs.appendFileSync(path.join(src, 'rules', 'GLOBAL_RULES.md'), `\n- ${marker}\n`);
+  fs.appendFileSync(path.join(src, 'workflows', 'commands', 'team-commit.md'), `\n${marker}\n`);
+
+  r = inst(['--client', 'all']);
+  assert(r.status === 0, `upgrade install failed: ${r.stderr}`);
+  assert(fs.readFileSync(path.join(pb, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes(marker), 'core payload not upgraded');
+  assert(!fs.existsSync(path.join(pb, 'rules', 'stale-old-file.md')), 'stale core file not cleared');
+  assert(fs.existsSync(path.join(pb, 'phaseleap.config.json')), 'upgrade must keep the installed config');
+  assert(fs.readFileSync(path.join(home, '.claude', 'commands', 'team-commit.md'), 'utf8').includes(marker), 'team command not refreshed');
+  assert(fs.readFileSync(path.join(home, '.codex', 'AGENTS.md'), 'utf8').includes(marker), 'Codex block not refreshed');
+  assert(fs.readFileSync(path.join(pb, 'cursor', `${DEFAULTS.id}.mdc`), 'utf8').includes(marker), 'Cursor .mdc not refreshed');
+  const md2 = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
+  assert(!md2.includes('OLD BLOCK BODY') && md2.split(BEGIN).length === 2, 'CLAUDE.md block not replaced in place');
+  const st2 = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8'));
+  const ss2 = st2.hooks.SessionStart.filter((g) => g.hooks.some((h) => h.command.includes(`${PB_DIR}/hooks/`)));
+  assert(ss2.length === 1 && ss2[0].matcher.includes('compact') && ss2[0].hooks[0].command.includes('--format claude'), 'managed hook not refreshed in place');
+  assert(st2.hooks.PreToolUse.length === 2, 'PreToolUse groups changed unexpectedly');
+  assert(bakCount() > baks1, 'changed settings/CLAUDE.md were not backed up');
+  console.log('[PASS] Upgrade: rerun overwrites core/commands/blocks/hooks, clears stale files, backs up changed configs');
+
+  // --- uninstall: clean rollback (only .bak-* backups may remain besides the user's own files)
+  r = inst(['--client', 'all', '--uninstall']);
+  assert(r.status === 0, `uninstall failed: ${r.stderr}`);
+  const left = snapshot(home);
+  for (const k of Object.keys(left)) if (/\.bak-\d{8}-\d{6}(-\d+)?$/.test(k)) delete left[k];
+  const expected = {
+    '.claude/CLAUDE.md': userClaudeMd,
+    '.claude/commands/commit.md': 'user own commit command\n',
+    [`${PB_DIR}/local/lessons.local.md`]: 'personal lesson\n',
+  };
+  const settingsLeft = JSON.parse(left['.claude/settings.json'] || 'null');
+  delete left['.claude/settings.json'];
+  assert(JSON.stringify(settingsLeft) === JSON.stringify(userSettings), `settings.json not restored: ${JSON.stringify(settingsLeft)}`);
+  const sorted = (o) => JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b))));
+  assert(sorted(left) === sorted(expected), `uninstall left artifacts / content mismatch:\n${JSON.stringify(left, null, 1)}`);
+  console.log('[PASS] --uninstall: user files intact, settings restored, no managed artifacts left (local/ kept)');
+
+  // --- clean home: no backups of installer-created files, per-client cursor uninstall, empty dirs removed
+  const home3 = path.join(tmpRoot, 'home-clean');
+  fs.mkdirSync(home3);
+  const pb3 = path.join(home3, PB_DIR);
+  const inst3 = (args) => run([installer, '--home', home3, ...args], { home: home3 });
+  const allEntries = (dir) => {
+    const out = [];
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const full = path.join(d, e.name);
+        out.push(toPosix(path.relative(dir, full)) + (e.isDirectory() ? '/' : ''));
+        if (e.isDirectory()) walk(full);
+      }
+    };
+    walk(dir);
+    return out;
+  };
+  const baks3 = () => walkFiles(home3).filter((f) => /\.bak-\d{8}-\d{6}(-\d+)?$/.test(f));
+  r = inst3(['--client', 'all']);
+  assert(r.status === 0, `clean install failed: ${r.stderr}`);
+  // Upgrade an installer-created CLAUDE.md that holds only the managed block: refreshed without a backup.
+  const cm3 = path.join(home3, '.claude', 'CLAUDE.md');
+  fs.writeFileSync(cm3, fs.readFileSync(cm3, 'utf8').replace('## PhaseLeap', '## OLD BLOCK BODY'));
+  r = inst3(['--client', 'all']);
+  assert(r.status === 0 && !fs.readFileSync(cm3, 'utf8').includes('OLD BLOCK BODY'), 'clean-home block not refreshed');
+  assert(baks3().length === 0, `installer-created files must not be backed up: ${baks3().join(', ')}`);
+  // Cursor-only uninstall removes just the .mdc and leaves the other clients installed.
+  const mdc3 = path.join(pb3, 'cursor', `${DEFAULTS.id}.mdc`);
+  assert(fs.existsSync(mdc3), 'clean-home .mdc missing');
+  r = inst3(['--client', 'cursor', '--uninstall']);
+  assert(r.status === 0, `cursor uninstall failed: ${r.stderr}`);
+  assert(!fs.existsSync(mdc3) && !fs.existsSync(path.join(pb3, 'cursor')), '--uninstall --client cursor must remove the .mdc');
+  assert(fs.existsSync(cm3) && fs.existsSync(path.join(pb3, 'rules', 'GLOBAL_RULES.md')), 'cursor uninstall must not touch other clients / core');
+  // User adds own text to an installer-created file: from then on it is backed up before changes.
+  fs.appendFileSync(cm3, '\n# my own notes\n');
+  r = inst3(['--client', 'claude', '--uninstall']);
+  assert(r.status === 0 && fs.readFileSync(cm3, 'utf8').includes('# my own notes') && !fs.readFileSync(cm3, 'utf8').includes(BEGIN), 'claude uninstall must keep user text in created CLAUDE.md');
+  assert(baks3().length === 1, `created file with user text must be backed up once: ${baks3().join(', ')}`);
+  fs.rmSync(cm3);
+  for (const b of baks3()) fs.rmSync(b);
+  r = inst3(['--client', 'all', '--uninstall']);
+  assert(r.status === 0, `clean full uninstall failed: ${r.stderr}`);
+  const left3 = allEntries(home3);
+  assert(left3.length === 0, `clean install + uninstall must leave nothing behind (no .bak-*, no empty dirs): ${left3.join(', ')}`);
+  console.log('[PASS] Clean home: no backups of installer-created files, --client cursor uninstall, empty dirs removed');
+
+  // --- custom config: id / prefix renaming end to end
+  const home2 = path.join(tmpRoot, 'home-custom');
+  fs.mkdirSync(home2);
+  const inst2 = (args) => run([installer, '--home', home2, '--config', customCfgFile, ...args], { home: home2 });
+  r = inst2(['--client', 'all']);
+  assert(r.status === 0, `custom-config install failed: ${r.stderr || r.stdout}`);
+  r = inst2(['--client', 'all']);
+  assert(!/\[(UPDATE|CREATE|BACKUP|COPY)\]/.test(r.stdout), `custom-config reinstall not idempotent:\n${r.stdout}`);
+  const pb2 = path.join(home2, `.${CUSTOM.id}`);
+  assert(!fs.existsSync(path.join(home2, PB_DIR)), 'custom id must not create the default payload dir');
+  assert(JSON.parse(fs.readFileSync(path.join(pb2, 'phaseleap.config.json'), 'utf8')).hooksPath === '.husky', 'custom config not installed');
+  for (const f of ['commands/acme-commit.md', 'commands/acme-commit-push-pr.md', 'commands/acme-prune-gone.md', 'agents/acme-code-reviewer.md', 'skills/acme-pg-rules/SKILL.md']) {
+    assert(fs.existsSync(path.join(home2, '.claude', f)), `custom prefix: ${f} missing`);
+  }
+  assert(!fs.existsSync(path.join(home2, '.claude', 'commands', 'team-commit.md')), 'custom prefix must not install team-* files');
+  const skill2 = fs.readFileSync(path.join(home2, '.claude', 'skills', 'acme-pg-rules', 'SKILL.md'), 'utf8');
+  assert(/^name: acme-pg-rules$/m.test(skill2), 'frontmatter name not renamed');
+  const pr2 = fs.readFileSync(path.join(home2, '.claude', 'commands', 'acme-commit-push-pr.md'), 'utf8');
+  assert(pr2.includes('acme-commit') && !/(?<![A-Za-z0-9_-])team-[a-z]/.test(pr2), 'cross-references not renamed');
+  assert(fs.existsSync(path.join(home2, '.agents', 'skills', 'acme-pg-rules', 'SKILL.md')), 'Codex custom-prefix skill missing');
+  const md3 = fs.readFileSync(path.join(home2, '.claude', 'CLAUDE.md'), 'utf8');
+  assert(md3.includes(`<!-- ${CUSTOM.id}:begin -->`) && md3.includes(`/.${CUSTOM.id}/rules/GLOBAL_RULES.md`), 'custom id marker/import missing');
+  const gl3 = fs.readFileSync(path.join(pb2, 'rules', 'GLOBAL_RULES.md'), 'utf8');
+  assert(gl3.includes(`~/.${CUSTOM.id}/local/`) && !gl3.includes(`~/${PB_DIR}/`), 'payload docs must point at the custom id dir');
+  const st3 = JSON.parse(fs.readFileSync(path.join(home2, '.claude', 'settings.json'), 'utf8'));
+  assert(st3.hooks.PreToolUse[0].hooks[0].command.includes(`.${CUSTOM.id}/hooks/git-guard.mjs`), 'custom id hook path missing');
+  const agy2 = path.join(home2, '.gemini', 'config', 'plugins', CUSTOM.id);
+  assert(JSON.parse(fs.readFileSync(path.join(agy2, 'phaseleap.config.json'), 'utf8')).prefix === 'acme-', 'AGY plugin config missing');
+  assert(fs.existsSync(path.join(pb2, 'cursor', `${CUSTOM.id}.mdc`)), 'custom .mdc name missing');
+  r = inst2(['--client', 'all', '--uninstall']);
+  assert(r.status === 0, `custom uninstall failed: ${r.stderr}`);
+  const left2 = fs.readdirSync(home2);
+  assert(left2.length === 0, `custom uninstall left files or dirs: ${left2.join(', ')}`);
+  console.log('[PASS] Custom config: id dir/marker/plugin/.mdc, prefix renames files+dirs+frontmatter+refs, clean uninstall');
+}
+
+// ---------------------------------------------------------------------------
+// 5) git-guard
+// ---------------------------------------------------------------------------
+function guard(gitGuard, cmd, cwd, extraEnv) {
+  const ra = run([gitGuard, '--format', 'antigravity'], {
+    input: JSON.stringify({ hookEventName: 'PreToolUse', cwd, toolCall: { name: 'run_command', args: { CommandLine: cmd } } }),
+    extraEnv,
+  });
+  assert(ra.status === 0, `AGY git-guard exit ${ra.status}: ${ra.stderr}`);
+  const agy = JSON.parse(ra.stdout).decision;
+  const rc = run([gitGuard, '--format', 'claude'], { input: JSON.stringify({ cwd, tool_input: { command: cmd } }), extraEnv });
+  assert(rc.status === 0, `Claude git-guard exit ${rc.status}`);
+  const claude = rc.stdout.trim() ? JSON.parse(rc.stdout).hookSpecificOutput.permissionDecision : 'allow';
+  return { agy, claude, stderr: ra.stderr + rc.stderr };
+}
+
+function makeRepoWithOrigin(name, branch = 'master') {
+  const bare = path.join(tmpRoot, `${name}-origin.git`);
+  const repo = path.join(tmpRoot, name);
+  git(tmpRoot, 'init', '--bare', '-b', branch, bare);
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-b', branch);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
+  git(repo, 'add', 'a.txt');
+  git(repo, 'commit', '-m', 'init');
+  git(repo, 'remote', 'add', 'origin', bare);
+  git(repo, 'push', '-q', '-u', 'origin', branch);
+  return { repo, bare };
+}
+
+const EXPECT = { allow: ['allow', 'allow'], deny: ['deny', 'deny'], ask: ['force_ask', 'ask'] };
+
+function testGitGuard() {
+  const gitGuard = path.join(REPO_ROOT, 'hooks', 'git-guard.mjs');
+  const nonRepo = path.join(tmpRoot, 'not-a-repo');
+  fs.mkdirSync(nonRepo, { recursive: true });
+
+  const staticCases = [
+    ['status', 'git status --short', 'allow'],
+    ['feat push explicit', 'git push -u origin feat/invoice', 'allow'],
+    ['feat/master-plan explicit', 'git push -u origin feat/master-plan', 'allow'],
+    ['add specific', 'git add src/a.py src/b.py', 'allow'],
+    ['commit msg mentions add -A', 'git commit -m "do not use git add -A"', 'allow'],
+    ['commit msg mentions -a', "git commit -m 'fix -a flag; git add .'", 'allow'],
+    ['multi-line ls -A', 'git add a.py\nls -A', 'allow'],
+    ['commit -ma (message "a")', 'git commit -ma', 'allow'],
+    ['push dry-run -n', 'git push -n origin feat/x', 'allow'],
+    ['add -A', 'git add -A', 'deny'],
+    ['add --all', 'git add --all', 'deny'],
+    ['add .', 'git add .', 'deny'],
+    ['add -- .', 'git add -- .', 'deny'],
+    ['add :/', 'git add :/', 'deny'],
+    ['add -u', 'git add -u', 'deny'],
+    ['add --update', 'git add --update', 'deny'],
+    ['add -Av', 'git add -Av', 'deny'],
+    ['add -v .', 'git add -v .', 'deny'],
+    ['stage -A', 'git stage -A', 'deny'],
+    ['-C add -A', 'git -C repo add -A', 'deny'],
+    ['-c add -A', 'git -c core.quotepath=off add -A', 'deny'],
+    ['--git-dir add -A', 'git --git-dir=.git --work-tree . add -A', 'deny'],
+    ['PS call operator', '& git add -A', 'deny'],
+    ['chained after cd', 'cd repo && git add .', 'deny'],
+    ['commit -am', 'git commit -am "wip"', 'deny'],
+    ['commit -qa', 'git commit -qa', 'deny'],
+    ['commit -va', 'git commit -va', 'deny'],
+    ['commit -sam', 'git commit -sam "x"', 'deny'],
+    ['commit --all', 'git commit --all -m x', 'deny'],
+    ['commit --no-verify', 'git commit --no-verify -m x', 'ask'],
+    ['commit -n', 'git commit -n -m x', 'ask'],
+    ['push --no-verify', 'git push --no-verify origin feat/x', 'ask'],
+    ['push master', 'git push origin master', 'ask'],
+    ['push main', 'git push origin main', 'ask'],
+    ['push HEAD:master', 'git push origin HEAD:master', 'ask'],
+    ['push refs/heads/main', 'git push origin feat/x:refs/heads/main', 'ask'],
+    ['push master 2>&1', 'git push origin master 2>&1', 'ask'],
+    ['force push', 'git push --force origin feat/x', 'ask'],
+    ['force-with-lease', 'git push --force-with-lease=feat/x origin feat/x', 'ask'],
+    ['push -fu', 'git push -fu origin feat/x', 'ask'],
+    ['push -uf', 'git push -uf origin feat/x', 'ask'],
+    ['+refspec', 'git push origin +feat/x', 'ask'],
+    ['delete', 'git push origin --delete feat/x', 'ask'],
+    [':refspec', 'git push origin :feat/x', 'ask'],
+    ['push --tags', 'git push --tags', 'ask'],
+    ['deploy tag', 'git push origin deploy-v1-test', 'ask'],
+    ['refs/tags', 'git push origin refs/tags/v1', 'ask'],
+    ['variable refspec', 'git push origin "$DEPLOY_TAG"', 'ask'],
+    ['bare push outside repo (fail-safe)', 'git push', 'ask'],
+    ['bash -c add -A', 'bash -c "git add -A"', 'deny'],
+    ['sh -lc commit -am', "sh -lc 'cd x && git commit -am wip'", 'deny'],
+    ['pwsh -Command force push', 'pwsh -NoProfile -Command "git push --force origin feat/x"', 'ask'],
+    ['cmd /c status', 'cmd /c "git status"', 'allow'],
+    ['-c core.hooksPath bypass', 'git -c core.hooksPath=/dev/null commit -m x', 'ask'],
+    ['config hooksPath elsewhere', 'git config core.hooksPath /tmp/nohooks', 'ask'],
+    ['config --unset hooksPath', 'git config --unset core.hooksPath', 'ask'],
+    ['config hooksPath .githooks', 'git config core.hooksPath .githooks', 'allow'],
+    ['config hooksPath ./.githooks/', 'git config core.hooksPath ./.githooks/', 'allow'],
+    ['config get hooksPath', 'git config --get core.hooksPath', 'allow'],
+  ];
+  for (const [label, cmd, exp] of staticCases) {
+    const got = guard(gitGuard, cmd, nonRepo);
+    assert(got.agy === EXPECT[exp][0] && got.claude === EXPECT[exp][1], `git-guard [${label}] ${JSON.stringify(cmd)}: expected ${exp}, got AGY=${got.agy} Claude=${got.claude}`);
+  }
+
+  // Real repo: resolve bare push / HEAD targets
+  const { repo } = makeRepoWithOrigin('guard-repo');
+  const repoCases = [];
+  const check = (label, cmd, exp) => {
+    const got = guard(gitGuard, cmd, repo);
+    assert(got.agy === EXPECT[exp][0] && got.claude === EXPECT[exp][1], `git-guard repo [${label}]: expected ${exp}, got AGY=${got.agy} Claude=${got.claude}`);
+    repoCases.push(label);
+  };
+  check('bare push on master', 'git push', 'ask');
+  {
+    const got = guard(gitGuard, `cd "${repo}" && git push`, nonRepo);
+    assert(got.agy === 'force_ask' && got.claude === 'ask', `cd <repo> && git push from elsewhere must resolve in <repo>: AGY=${got.agy}`);
+    repoCases.push('cd repo && bare push');
+  }
+  check('push origin HEAD on master', 'git push origin HEAD', 'ask');
+  check('push -u origin HEAD on master', 'git push -u origin HEAD', 'ask');
+  git(repo, 'checkout', '-q', '-b', 'feat/master-plan');
+  git(repo, 'push', '-q', '-u', 'origin', 'feat/master-plan');
+  check('bare push on feat/master-plan', 'git push', 'allow');
+  check('push origin HEAD on feat/master-plan', 'git push origin HEAD', 'allow');
+  check('push HEAD:master from feat', 'git push origin HEAD:master', 'ask');
+  // feat branch tracking origin/master + push.default=upstream -> bare push writes master
+  git(repo, 'checkout', '-q', '-b', 'feat/tracks-master', '--track', 'origin/master');
+  git(repo, 'config', 'push.default', 'upstream');
+  check('bare push, upstream=origin/master', 'git push', 'ask');
+  git(repo, 'config', '--unset', 'push.default');
+  git(repo, 'checkout', '-q', 'feat/master-plan');
+  git(repo, 'tag', 'v1.2');
+  check('bare local tag name', 'git push origin v1.2', 'ask');
+  git(repo, 'checkout', '-q', '--detach');
+  check('bare push on detached HEAD', 'git push', 'ask');
+
+  // Fail-safe protocol cases
+  let r = run([gitGuard, '--format', 'antigravity'], { input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: {} } }) });
+  assert(JSON.parse(r.stdout).decision === 'force_ask' && /fail-safe/.test(r.stderr), `AGY empty args should force_ask: ${r.stdout}`);
+  r = run([gitGuard, '--format', 'antigravity'], { input: '{not json' });
+  assert(JSON.parse(r.stdout).decision === 'force_ask', `AGY bad JSON should force_ask: ${r.stdout}`);
+  r = run([gitGuard, '--format', 'claude'], { input: '{not json' });
+  assert(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision === 'ask' && /fail-safe/.test(r.stderr), `Claude bad JSON should ask: ${r.stdout}`);
+  r = run([gitGuard], { input: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }) });
+  assert(JSON.parse(r.stdout).decision === 'allow', 'auto-detected AGY allow must emit {"decision":"allow"}');
+
+  const total = staticCases.length + repoCases.length;
+  console.log(`[PASS] git-guard.mjs (${total} commands x 2 protocols = ${total * 2} cases + 4 fail-safe/protocol cases)`);
+
+  // Custom config via env override
+  const env = { [CONFIG_ENV]: customCfgFile };
+  const customCases = [
+    ['custom: push trunk', 'git push origin trunk', 'ask'],
+    ['custom: push release/* glob', 'git push origin release/2.0', 'ask'],
+    ['custom: push master no longer protected', 'git push origin master', 'allow'],
+    ['custom: deploy- no longer special', 'git push origin deploy-x', 'allow'],
+    ['custom: ship- prefix', 'git push origin ship-v1', 'ask'],
+    ['custom: hooksPath .husky allowed', 'git config core.hooksPath .husky', 'allow'],
+    ['custom: hooksPath .githooks asks', 'git config core.hooksPath .githooks', 'ask'],
+    ['custom: add -A still denied', 'git add -A', 'deny'],
+  ];
+  for (const [label, cmd, exp] of customCases) {
+    const got = guard(gitGuard, cmd, nonRepo, env);
+    assert(got.agy === EXPECT[exp][0] && got.claude === EXPECT[exp][1], `git-guard [${label}]: expected ${exp}, got AGY=${got.agy} Claude=${got.claude}`);
+  }
+  // Invalid config -> defaults (stricter) + warning, never a crash.
+  const badCfg = path.join(tmpRoot, 'bad-hook.config.json');
+  fs.writeFileSync(badCfg, '{not json');
+  const got = guard(gitGuard, 'git push origin master', nonRepo, { [CONFIG_ENV]: badCfg });
+  assert(got.agy === 'force_ask' && got.claude === 'ask' && /ignoring unreadable config/.test(got.stderr), `bad hook config must fall back to defaults: ${JSON.stringify(got)}`);
+  console.log(`[PASS] git-guard.mjs custom config (${customCases.length} commands x 2 protocols + invalid-config fallback)`);
+}
+
+// ---------------------------------------------------------------------------
+// 6) session-preflight
+// ---------------------------------------------------------------------------
+function preflight(cwd, format = 'claude', extraEnv) {
+  const pf = path.join(REPO_ROOT, 'hooks', 'session-preflight.mjs');
+  const r = run([pf, '--format', format], { input: JSON.stringify({ hookEventName: 'SessionStart', cwd, workspacePaths: [cwd] }), extraEnv });
+  assert(r.status === 0, `preflight exit ${r.status}: ${r.stderr}`);
+  const j = JSON.parse(r.stdout);
+  return format === 'claude' ? j.hookSpecificOutput.additionalContext + '\n' + (j.systemMessage || '') : j.injectSteps[0].systemMessage.systemMessage;
+}
+
+function testPreflight() {
+  // Unborn repo with .githooks but no hooksPath
+  const empty = path.join(tmpRoot, 'empty-repo');
+  fs.mkdirSync(path.join(empty, '.githooks'), { recursive: true });
+  git(empty, 'init', '-b', 'master');
+  for (const fmt of ['claude', 'antigravity']) {
+    const m = preflight(empty, fmt);
+    assert(m.includes('empty-repo') && m.includes('空仓'), `[${fmt}] unborn branch not recognised: ${m}`);
+    assert(m.includes('当前位于 master'), `[${fmt}] protected-branch warning missing on unborn repo: ${m}`);
+    assert(m.includes('未启用仓库 .githooks'), `[${fmt}] hooks warning missing: ${m}`);
+  }
+
+  // hooksPath variants resolved relative to repo root
+  for (const v of ['./.githooks', '.githooks/', toPosix(path.join(empty, '.githooks'))]) {
+    git(empty, 'config', 'core.hooksPath', v);
+    const m = preflight(empty);
+    assert(!m.includes('未启用仓库 .githooks'), `hooksPath=${v} wrongly reported as disabled: ${m}`);
+  }
+  git(empty, 'config', 'core.hooksPath', 'hooks-elsewhere');
+  assert(preflight(empty).includes('未启用仓库 .githooks'), 'wrong hooksPath not reported');
+
+  // Behind origin/master + FETCH_HEAD freshness
+  const { repo, bare } = makeRepoWithOrigin('pf-repo');
+  git(repo, 'checkout', '-q', '-b', 'feat/x', '--no-track', 'origin/master');
+  const other = path.join(tmpRoot, 'pf-other');
+  git(tmpRoot, 'clone', '-q', bare, other);
+  fs.writeFileSync(path.join(other, 'b.txt'), 'b\n');
+  git(other, 'add', 'b.txt');
+  git(other, 'commit', '-m', 'upstream change');
+  git(other, 'push', '-q', 'origin', 'master');
+  let m = preflight(repo);
+  assert(m.includes('从未 fetch'), `missing never-fetched warning: ${m}`);
+  git(repo, 'fetch', '-q', 'origin');
+  m = preflight(repo);
+  assert(/落后 origin\/master 共 1 个提交/.test(m), `behind origin/master not reported: ${m}`);
+  assert(!m.includes('超过 24 小时'), `fresh FETCH_HEAD reported stale: ${m}`);
+  const fh = path.join(repo, '.git', 'FETCH_HEAD');
+  const old = new Date(Date.now() - 48 * 3600 * 1000);
+  fs.utimesSync(fh, old, old);
+  m = preflight(repo, 'antigravity');
+  assert(m.includes('超过 24 小时'), `stale FETCH_HEAD not reported: ${m}`);
+
+  // Detached HEAD
+  git(repo, 'checkout', '-q', '--detach');
+  m = preflight(repo);
+  assert(m.includes('detached HEAD'), `detached HEAD not reported: ${m}`);
+
+  // Non-repo -> empty output (Claude) / {} (AGY)
+  const pf = path.join(REPO_ROOT, 'hooks', 'session-preflight.mjs');
+  const nr = path.join(tmpRoot, 'not-a-repo');
+  const rc = run([pf, '--format', 'claude'], { input: JSON.stringify({ cwd: nr }) });
+  const ra = run([pf, '--format', 'antigravity'], { input: JSON.stringify({ cwd: nr }) });
+  assert(rc.stdout === '' && ra.stdout === '{}', 'non-repo preflight should be silent');
+  console.log('[PASS] session-preflight.mjs (unborn, hooksPath variants, behind origin/master, FETCH_HEAD age, detached, non-repo; dual protocol)');
+
+  // Custom config: mainBranch trunk, hooksPath .husky, fetchStaleHours 2
+  const env = { [CONFIG_ENV]: customCfgFile };
+  const c = makeRepoWithOrigin('pf-custom', 'trunk');
+  fs.mkdirSync(path.join(c.repo, '.husky'));
+  m = preflight(c.repo, 'claude', env);
+  assert(m.includes('当前位于 trunk') && m.includes('未启用仓库 .husky'), `custom protected branch / hooksPath not reported: ${m}`);
+  git(c.repo, 'config', 'core.hooksPath', '.husky');
+  git(c.repo, 'checkout', '-q', '-b', 'feat/y', '--no-track', 'origin/trunk');
+  git(c.repo, 'fetch', '-q', 'origin');
+  const fh2 = path.join(c.repo, '.git', 'FETCH_HEAD');
+  const old2 = new Date(Date.now() - 3 * 3600 * 1000);
+  fs.utimesSync(fh2, old2, old2);
+  m = preflight(c.repo, 'antigravity', env);
+  assert(!m.includes('未启用仓库') && !m.includes('当前位于'), `custom config false positive: ${m}`);
+  assert(/落后 origin\/trunk 0 个提交/.test(m) && m.includes('超过 2 小时'), `custom mainBranch / fetchStaleHours not used: ${m}`);
+  console.log('[PASS] session-preflight.mjs custom config (mainBranch, hooksPath, fetchStaleHours)');
+}
+
+try {
+  testOpenSourceGuard();
+  testLineEndings();
+  testConfig();
+  testInstaller();
+  testGitGuard();
+  testPreflight();
+  console.log(`\n[ALL PASSED] ${passed} assertions. PhaseLeap is clean and ready to share.`);
+} catch (err) {
+  console.error(`\n[FAIL] ${err.message}`);
+  process.exitCode = 1;
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
