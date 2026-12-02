@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `gate/` (`phaseleap-gate`): a self-hosted required-check runner for pull requests on GitHub (check runs `<context>/tests` and `<context>/review` published as a GitHub App, with a warned token mode using commit statuses; one comment updated in place, edited only when written by the gate itself) and Gitee (built-in review/test marks, revoked at the start of a round when the head moves; the gate account must be the only reviewer and tester), plus a test-only `local` platform. It polls (no webhooks, no inbound ports), comments and marks; it never merges or deploys. Modes: `--dry-run`, `--shadow`, live.
+- Admission and triage before anything runs: author allow-list, gate paths reverted to the target-branch version, no-run paths, SQL migration risk classification, new environment variable detection, prompt-injection tripwires, forbidden paths.
+- Pluggable two-phase AI review (plan without the diff, then judge the diff) that runs before any PR code; a P0 or an unavailable review means no code runs. The reviewer starts in the gate's scratch directory with the code passed read-only as `{code_dir}`; Claude Code commands without the hardening flags are refused at load.
+- Docker sandbox for every check: non-root, no capabilities, read-only root, network `none` by default, egress only through a per-step squid proxy limited to allow-listed registries, code loaded with `git archive` into a named volume, optional hardened throwaway Postgres; `--sandbox-selfcheck` proves the isolation on the gate machine.
+- `cmd` and `junit` checks compared with cached, health-checked target-branch baselines (`--accept-baseline`, committed seeds), flaky re-runs, silent retries for environment-class problems; a pass that rests on the target branch failing too never marks "tests passed", and tests that vanish or become skipped withhold "tests passed" (review still marked) and are listed in the comment; sandbox images (`gate/docker/`), example configs with AI review off and a 5-minute local demo (`gate/examples/`).
+- Gate hardening: `github.auth` is required (token mode also needs `accept_forgeable_statuses: true`); GitHub App installation tokens are narrowed to the configured repositories and minimal permissions, with a warning for a group/other-readable key file; Claude Code reviewer flags may appear once and every value is checked; every non-pass verdict clears earlier Gitee marks first; the lock is taken over when a live pid stops its heartbeat, takeovers are serialised, and `--once` exits `4` after `lock.alert_after_hours` without the lock; the self-check refuses `allow_fake_ip_dns` unless DNS really answers with fake-ip addresses.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

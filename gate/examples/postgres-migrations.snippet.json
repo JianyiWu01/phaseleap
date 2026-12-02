@@ -1,0 +1,27 @@
+{
+  "$comment": "Snippet: merge the keys below into one repos.<key> entry. It (1) sends risky migrations to a maintainer before anything runs and (2) applies the migrations this PR adds or modifies to a throwaway Postgres on an --internal network, each one twice (idempotency). PGHOST/PGPORT/PGUSER/PGDATABASE are injected (trust auth, no password); the role is not a superuser and COPY ... PROGRAM is refused.",
+  "migration": {
+    "$comment": "New .sql files with additive DDL only take the normal path. Modified/deleted migrations, DROP/TRUNCATE/DELETE/UPDATE/RENAME/type changes, ALTER TABLE or CREATE INDEX (non-CONCURRENT) on existing tables without lock_timeout, and uncommented SQL after the rollback marker go to a maintainer.",
+    "paths": ["db/migrations/**"],
+    "exempt": ["db/migrations/rollbacks/**"],
+    "rollback_marker": "-- rollback:"
+  },
+  "checks": [
+    {
+      "id": "migrations-apply",
+      "type": "cmd",
+      "services": ["pg"],
+      "$comment": "Inside the sandbox /work/src is a git repository whose HEAD is the target branch and whose index is the merge, so `git diff --cached HEAD` lists exactly what the PR adds or modifies. Existing migrations are applied first to build the schema; if one of THEM fails the check exits 3 (human_exit_code) and a maintainer looks: the PR cannot be judged on a broken chain, and that is never a pass. Then every PR migration is applied twice; a failure on either run fails the PR. No baseline: nothing here can pass because the target branch also fails.",
+      "steps": [
+        ["sh", "-c", "set -u; g='git -c core.hooksPath=/dev/null -c core.fsmonitor=false'; new=$($g diff --cached --no-textconv --no-ext-diff --name-only --diff-filter=AM HEAD -- 'db/migrations/*.sql' | sort); for f in $(ls db/migrations/*.sql 2>/dev/null | sort); do if printf '%s\\n' \"$new\" | grep -qxF \"$f\"; then continue; fi; psql -v ON_ERROR_STOP=1 -q -f \"$f\" || { echo \"existing migration $f failed: the chain is broken on the target branch\"; exit 3; }; done; [ -n \"$new\" ] || { echo 'no added or modified migrations'; exit 0; }; for f in $new; do for i in 1 2; do echo \"== $f (run $i)\"; psql -v ON_ERROR_STOP=1 -q -f \"$f\" || exit 1; done; done"]
+      ],
+      "human_exit_code": 3,
+      "when": { "changed": ["db/migrations/**"] },
+      "timeout_sec": 600
+    }
+  ],
+  "sandbox_hint": {
+    "$comment": "Not a repo key: put this under the top-level sandbox object if migrations GRANT to roles that must already exist.",
+    "pg": { "pre_roles": ["app_readonly", "app_writer"] }
+  }
+}

@@ -706,6 +706,20 @@ function testPreflight() {
   console.log('[PASS] session-preflight.mjs custom config (mainBranch, hooksPath, fetchStaleHours)');
 }
 
+// ---------------------------------------------------------------------------
+// 7) PR gate (gate/): its own node --test suite (no Docker, no network; fake HTTP servers and a local git platform)
+// ---------------------------------------------------------------------------
+function testGate() {
+  const testDir = path.join(REPO_ROOT, 'gate', 'test');
+  const files = fs.readdirSync(testDir).filter((f) => f.endsWith('.test.mjs')).map((f) => path.join(testDir, f));
+  assert(files.length > 0, 'gate/test has no *.test.mjs files');
+  const r = spawnSync(process.execPath, ['--test', ...files], { cwd: REPO_ROOT, encoding: 'utf8', env: sandboxEnv(tmpRoot) });
+  const out = `${r.stdout || ''}${r.stderr || ''}`;
+  const summary = out.split(/\r?\n/).filter((l) => /^\S+ (tests|pass|fail) \d+/.test(l)).join(', ');
+  assert(r.status === 0, `gate tests failed (exit ${r.status}):\n${out.split(/\r?\n/).slice(-60).join('\n')}`);
+  console.log(`[PASS] gate/ node --test (${files.length} files; ${summary})`);
+}
+
 try {
   testOpenSourceGuard();
   testLineEndings();
@@ -713,6 +727,7 @@ try {
   testInstaller();
   testGitGuard();
   testPreflight();
+  testGate();
   console.log(`\n[ALL PASSED] ${passed} assertions. PhaseLeap is clean and ready to share.`);
 } catch (err) {
   console.error(`\n[FAIL] ${err.message}`);

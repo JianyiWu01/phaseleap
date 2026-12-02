@@ -1,0 +1,109 @@
+{
+  "$comment": "Example: a Node.js repository on GitHub, gate running as a GitHub App. Copy next to your state directory, adjust owner/repos/allow-list, run --dry-run first, then --shadow, then live. Every key is described in gate/README.md#configuration-reference.",
+  "platform": "github",
+  "owner": "your-org",
+  "state_dir": "./gate-state",
+  "work_dir": "./gate-work",
+  "locale": "en",
+  "poll_minutes": 15,
+  "retry": {
+    "max_attempts": 3,
+    "backoff_minutes": [10, 30, 90]
+  },
+  "author_allowlist": ["alice", "bob"],
+  "comment": {
+    "title": "phaseleap-gate",
+    "maintainer": "the maintainers",
+    "owners_doc": "CODEOWNERS",
+    "tail_lines": 8
+  },
+  "github": {
+    "$comment": "Runs as a GitHub App (recommended): verdicts become check runs that only this App can create or update. In branch protection / rulesets add the required checks \"phaseleap-gate/tests\" (and \"phaseleap-gate/review\" once the AI review is on) and set their source to this App. github.auth is required (no default). Token mode (\"auth\": \"token\" plus \"accept_forgeable_statuses\": true and token_env) publishes forgeable commit statuses; see gate/README.md, \"GitHub: App vs token\".",
+    "auth": "app",
+    "app_id": 123456,
+    "installation_id": 7890123,
+    "private_key_file": "./phaseleap-gate.private-key.pem",
+    "status_context": "phaseleap-gate"
+  },
+  "sandbox": {
+    "memory": "4g",
+    "egress_proxy": {
+      "allow_domains": ["registry.npmjs.org"]
+    }
+  },
+  "review": {
+    "$comment": "Off by default: with review.enabled=false and repos.<key>.ai_review=false the gate marks \"tests passed\" only and leaves review to people. To turn the AI review on: install the CLI on the gate machine, set review.enabled=true here AND remove \"ai_review\": false from the repository (a repository that requires a review while it is disabled sends every PR to a maintainer). Claude Code commands must keep the hardening flags below; the gate refuses to load them otherwise.",
+    "enabled": false,
+    "output": "claude-json",
+    "model": "opus",
+    "max_budget_usd": 5,
+    "timeout_sec": 1200,
+    "two_phase": true,
+    "instructions": "Public API changes need a CHANGELOG entry. New endpoints need tests.",
+    "command": ["claude", "-p", "--output-format", "json", "--json-schema", "{schema}", "--model", "{model}", "--restricted", "--safe-mode",
+      "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--no-session-persistence", "--append-system-prompt", "{system_prompt}", "--max-budget-usd",
+      "{max_budget_usd}", "--add-dir", "{code_dir}"]
+  },
+  "repos": {
+    "web-app": {
+      "$comment": "write_enabled=false means nothing is posted outside --dry-run. Order: --dry-run rounds, then write_enabled=true with --shadow (comments only), then live.",
+      "base": "main",
+      "write_enabled": false,
+      "ai_review": false,
+      "reset_on_new_head": true,
+      "gate_paths": [".github/", "scripts/ci/"],
+      "no_run_paths": ["**/package.json", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/.npmrc", "**/.gitattributes",
+        "**/.gitmodules", "**/.lfsconfig"],
+      "human_review_paths": ["src/auth/", "src/billing/"],
+      "forbidden_paths": [".env", "**/*.pem"],
+      "env_scan": {
+        "enabled": true
+      },
+      "baseline_limits": {
+        "max_new_failures": 15,
+        "max_total_drift": 0.05
+      },
+      "checks": [
+        {
+          "id": "tests",
+          "type": "junit",
+          "$comment": "npm ci runs through the egress proxy with install scripts disabled; the test run itself is offline.",
+          "setup": [
+            {
+              "run": ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+              "network": "egress",
+              "caches": ["npm"],
+              "env": {
+                "NPM_CONFIG_CACHE": "/cache/npm"
+              }
+            }
+          ],
+          "run": ["node", "--test", "--test-reporter=junit", "--test-reporter-destination={junit}"],
+          "timeout_sec": 900
+        },
+        {
+          "id": "lint",
+          "type": "cmd",
+          "$comment": "Runs on the merge; when it fails, the same steps run on the base and only findings new to this PR fail it.",
+          "steps": [
+            {
+              "run": ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+              "network": "egress",
+              "caches": ["npm"],
+              "env": {
+                "NPM_CONFIG_CACHE": "/cache/npm"
+              }
+            },
+            ["npx", "--no-install", "eslint", "--format", "unix", "."]
+          ],
+          "baseline": true,
+          "finding_regex": "^<root>/(\\S+?):\\d+:\\d+: (.+)$",
+          "when": {
+            "changed": ["**/*.js", "**/*.mjs", "**/*.ts", "eslint.config.*"]
+          },
+          "timeout_sec": 600
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,40 @@
+# phaseleap-gate default sandbox image (tag phaseleap-gate-base:1): Python 3.11 + Node 22 + git + curl + psql.
+# Covers Python and Node repositories and is the image --sandbox-selfcheck uses.
+# Build: node gate/docker/build-image.mjs            (see gate/README.md, "Sandbox images")
+#
+# Project dependencies are NOT baked in: install them in a check step with network "egress" (npm ci, pip install into
+# /work/venv) or extend this image with FROM phaseleap-gate-base:1. Pin the base by digest for reproducible baselines:
+#   docker build --build-arg BASE=python:3.11-bookworm@sha256:<digest> ...
+ARG BASE=python:3.11-bookworm
+FROM ${BASE}
+
+ARG NODE_VERSION=22.14.0
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git curl ca-certificates xz-utils postgresql-client \
+ && rm -rf /var/lib/apt/lists/*
+
+# Node from the official tarball, verified against the release's SHASUMS256.txt.
+RUN set -eu; arch="$(dpkg --print-architecture)"; case "$arch" in amd64) n=x64;; arm64) n=arm64;; *) echo "unsupported arch $arch"; exit 1;; esac; \
+    f="node-v${NODE_VERSION}-linux-${n}.tar.xz"; cd /tmp; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${f}"; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${f}\$" | sha256sum -c -; \
+    mkdir -p /opt/node && tar -xJf "$f" -C /opt/node --strip-components=1 && rm "$f"; \
+    /opt/node/bin/node --version
+
+COPY prepare-tree.sh /opt/gate/prepare-tree.sh
+RUN chmod 755 /opt/gate/prepare-tree.sh \
+ && groupadd -g 1000 gate && useradd -u 1000 -g 1000 -M -d /work/.home -s /bin/sh gate \
+ && mkdir -p /work /cache/npm /cache/pip /cache/gradle && chown 1000:1000 /work /cache/npm /cache/pip /cache/gradle
+
+# PYTHONSAFEPATH=1 (python -P): the script directory / current directory is not put on sys.path, so a module planted
+# by a PR cannot shadow a standard or installed module.
+ENV PATH=/work/venv/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 \
+    HOME=/work/.home LANG=C.UTF-8 \
+    NPM_CONFIG_UPDATE_NOTIFIER=false NPM_CONFIG_FUND=false NPM_CONFIG_AUDIT=false
+
+LABEL phaseleap-gate.image="python"
+USER 1000:1000
+WORKDIR /work

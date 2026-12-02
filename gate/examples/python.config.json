@@ -1,0 +1,118 @@
+{
+  "$comment": "Example: a Python (pytest) repository on Gitee with a Postgres-backed test suite. On Gitee the gate account must be the ONLY reviewer and the ONLY tester of the repository, and the repository PR settings must require review + test and reset them on new commits (gate/README.md, \"Gitee setup\"). See gate/README.md#configuration-reference.",
+  "platform": "gitee",
+  "owner": "your-org",
+  "token_env": "GATE_GITEE_TOKEN",
+  "state_dir": "./gate-state",
+  "work_dir": "./gate-work",
+  "accepted_baselines_dir": "./accepted-baselines",
+  "locale": "zh",
+  "poll_minutes": 15,
+  "author_allowlist": ["alice", "bob"],
+  "comment": {
+    "title": "phaseleap-gate",
+    "maintainer": "the maintainers",
+    "tail_lines": 8
+  },
+  "sandbox": {
+    "memory": "6g",
+    "egress_proxy": {
+      "allow_domains": ["pypi.org", "files.pythonhosted.org"]
+    },
+    "pg": {
+      "pre_roles": ["app_readonly"]
+    }
+  },
+  "review": {
+    "$comment": "Off by default: with review.enabled=false and repos.<key>.ai_review=false the gate marks \"tests passed\" only and leaves review to people. To turn the AI review on: install the CLI on the gate machine, set review.enabled=true here AND remove \"ai_review\": false from the repository (a repository that requires a review while it is disabled sends every PR to a maintainer). Claude Code commands must keep the hardening flags below; the gate refuses to load them otherwise.",
+    "enabled": false,
+    "output": "claude-json",
+    "model": "opus",
+    "max_budget_usd": 5,
+    "command": ["claude", "-p", "--output-format", "json", "--json-schema", "{schema}", "--model", "{model}", "--restricted", "--safe-mode",
+      "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--no-session-persistence", "--append-system-prompt", "{system_prompt}", "--max-budget-usd",
+      "{max_budget_usd}", "--add-dir", "{code_dir}"]
+  },
+  "repos": {
+    "api-service": {
+      "base": "master",
+      "write_enabled": false,
+      "ai_review": false,
+      "reset_on_new_head": true,
+      "max_base_failures": 200,
+      "gate_paths": [".gitee/", "scripts/ci/"],
+      "no_run_paths": ["**/conftest.py", "**/requirements*.txt", "**/pyproject.toml", "**/setup.cfg", "**/setup.py", "**/pytest.ini", "**/tox.ini", "**/*.pth",
+        "**/sitecustomize.py", "**/usercustomize.py", "**/.gitattributes", "**/.gitmodules", "**/.lfsconfig"],
+      "human_review_paths": ["app/auth/", "app/payments/"],
+      "forbidden_paths": [".env", "**/*.pem", "secrets/"],
+      "env_scan": {
+        "enabled": true,
+        "settings_files": ["app/settings.py"]
+      },
+      "migration": {
+        "paths": ["migrations/**"],
+        "exempt": ["migrations/rollbacks/**"],
+        "rollback_marker": "-- rollback:"
+      },
+      "checks": [
+        {
+          "id": "pytest",
+          "type": "junit",
+          "$comment": "Dependencies go into /work/venv through the egress proxy; tests run offline against a throwaway Postgres. junit_family=xunit1 writes the file attribute, which rerun needs to build pytest node ids.",
+          "services": ["pg"],
+          "setup": [
+            {
+              "run": ["python", "-m", "venv", "/work/venv"]
+            },
+            {
+              "run": ["/work/venv/bin/pip", "install", "-r", "requirements.txt", "-r", "requirements-test.txt"],
+              "network": "egress",
+              "caches": ["pip"],
+              "env": {
+                "PIP_CACHE_DIR": "/cache/pip",
+                "PIP_DISABLE_PIP_VERSION_CHECK": "1"
+              }
+            }
+          ],
+          "run": ["/work/venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit1", "--junitxml={junit}"],
+          "rerun": ["/work/venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit1", "--junitxml={junit}"],
+          "env": {
+            "PYTEST_ADDOPTS": "--maxfail=1000"
+          },
+          "timeout_sec": 1800
+        },
+        {
+          "id": "ruff",
+          "type": "cmd",
+          "steps": [
+            {
+              "run": ["python", "-m", "venv", "/work/venv"]
+            },
+            {
+              "run": ["/work/venv/bin/pip", "install", "ruff==0.8.4"],
+              "network": "egress",
+              "caches": ["pip"],
+              "env": {
+                "PIP_CACHE_DIR": "/cache/pip"
+              }
+            },
+            ["/work/venv/bin/ruff", "check", "--output-format", "concise", "."]
+          ],
+          "baseline": true,
+          "finding_regex": "^(\\S+?):\\d+:\\d+: (\\S+) ",
+          "when": {
+            "changed": ["**/*.py", "ruff.toml"]
+          }
+        },
+        {
+          "id": "e2e-browser",
+          "type": "skip_env",
+          "reason": "browser end-to-end tests need a display; a maintainer runs them before release",
+          "when": {
+            "changed": ["frontend/"]
+          }
+        }
+      ]
+    }
+  }
+}

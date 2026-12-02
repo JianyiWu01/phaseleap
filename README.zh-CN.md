@@ -12,8 +12,9 @@
 - **四客户端安装器**：Claude Code、Codex、Antigravity、Cursor——`scripts/install-core.mjs`。
 - **带前缀的工作流**（命令、评审代理、PostgreSQL 技能）与**指南**——`workflows/`、`guides/`。
 - **自测**：380+ 断言——`scripts/verify-phaseleap.mjs`。
+- **`phaseleap-gate`**：自托管的 PR 必过检查执行器（先 AI 评审，再沙箱测试）——`gate/`。
 
-全部是纯 Node.js（v18+）脚本，**零依赖**。
+全部是纯 Node.js（v18+；gate 需要 v20+）脚本，**零依赖**。
 
 > 语言说明：规则正文、指南、工作流和钩子提示目前是中文；README 为英文，代码注释中英混合。欢迎贡献翻译（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
@@ -28,6 +29,14 @@
 - 服务端不能信任客户端做的任何事。
 
 **真正的门禁必须在服务端**：在 Git 托管平台把默认分支设为保护分支，要求 PR 与 CI 必过检查，凭据扫描和测试放在 CI 里跑。本套件是安全带，不是刹车。
+
+---
+
+## PR 门禁（`gate/`）
+
+`phaseleap-gate` 就是一个可以自己托管的服务端检查。它跑在你掌控的一台机器上，轮询 GitHub 或 Gitee 的 open PR（不用 webhook，不开入站端口），在任何 PR 代码执行**之前**先做独立的 AI 评审，再在加固的 Docker 沙箱里对合并预览跑测试，并与目标分支对比。结论变成一条评论加上必过检查标记（GitHub 上以 GitHub App 身份发的 check run、Gitee 审查/测试标记）。它从不合并、从不部署。
+
+从 [gate/README.zh-CN.md](gate/README.zh-CN.md) 开始：快速开始、配置参考、安全模型与局限、定时运行。
 
 ---
 
@@ -164,6 +173,7 @@ phaseleap/
 │   └── antigravity-plugin/         # Antigravity 插件模板
 ├── workflows/                      # commands/、agents/、skills/（按前缀安装）
 ├── guides/                         # worktree 并行 / 主从编排 / 独立评审 / 模型分档
+├── gate/                           # phaseleap-gate PR 检查执行器（gate.mjs、lib/、platforms/、docker/、examples/）
 ├── scripts/
 │   ├── install-core.mjs            # 安装 / 升级 / 卸载
 │   └── verify-phaseleap.mjs         # 自测

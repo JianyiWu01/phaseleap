@@ -12,8 +12,9 @@ A tool-agnostic, cross-platform (Windows / macOS / Linux) kit that makes AI codi
 - **An installer for four clients**: Claude Code, Codex, Antigravity and Cursor — `scripts/install-core.mjs`.
 - **Prefixed workflows** (commands, a reviewer agent, a PostgreSQL skill) and **guides** — `workflows/`, `guides/`.
 - **A self-test** with 380+ assertions — `scripts/verify-phaseleap.mjs`.
+- **`phaseleap-gate`**, a self-hosted required-check runner for pull requests (AI review, then sandboxed tests) — `gate/`.
 
-Everything is plain Node.js (v18+) with **zero dependencies**.
+Everything is plain Node.js (v18+; the gate needs v20+) with **zero dependencies**.
 
 > Language note: rule bodies, guides, workflows and hook messages are written in Chinese today; this README is English, and code comments are mixed Chinese and English. Translations are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
@@ -28,6 +29,14 @@ Everything is plain Node.js (v18+) with **zero dependencies**.
 - nothing a client does can be trusted by the server.
 
 **The real gate must be server-side**: mark your default branch as protected on your Git host, require pull requests and required CI checks, and run your secret scanning and tests in CI. Keep PhaseLeap as the seatbelt, not the brakes.
+
+---
+
+## PR gate (`gate/`)
+
+`phaseleap-gate` is one such server-side check you can host yourself. On one machine you control, it polls GitHub or Gitee for open pull requests (no webhooks, no inbound ports), runs an independent AI review **before** any PR code executes, then runs your tests in a locked-down Docker sandbox on the merge preview and compares them with the target branch. The verdict becomes one comment plus required-check marks (GitHub check runs published as a GitHub App, Gitee review/test marks). It never merges or deploys.
+
+Start with [gate/README.md](gate/README.md): quickstart, configuration reference, security model and limitations, scheduling.
 
 ---
 
@@ -164,6 +173,7 @@ phaseleap/
 │   └── antigravity-plugin/         # Antigravity plugin template
 ├── workflows/                      # commands/, agents/, skills/ (installed with the prefix)
 ├── guides/                         # worktrees, orchestration, independent review, model tiering
+├── gate/                           # phaseleap-gate PR check runner (gate.mjs, lib/, platforms/, docker/, examples/)
 ├── scripts/
 │   ├── install-core.mjs            # install / upgrade / uninstall
 │   └── verify-phaseleap.mjs         # self-test
