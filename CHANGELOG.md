@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `guides/05-knowledge-files.md`: guide to file-based AI knowledge (rule layering, `MEMORY.md` index + one-fact-per-file structure, index size discipline, weekly lint and monthly rule pruning, personal vs. team knowledge with redaction, and where project docs live / when to sync), linked from `rules/GLOBAL_RULES.md` and `rules/GLOBAL_RULES.zh-CN.md`.
 - `demo/run-demo.mjs` (`--lang en|zh-CN`) and walkthrough docs (`docs/demo.md`, `docs/demo.zh-CN.md`): 1-minute end-to-end demo covering Act 1 (`git-guard` blocking bulk staging/commits and allowing targeted `git add`) and Act 2 (`phaseleap-gate` local `--dry-run --once` baseline-aware PR verdicts with zero platform writes), plus early real-world rollout data (`docs/early-results.md`, `docs/early-results.zh-CN.md`).
 - English `rules/LESSONS_STARTER.md` and Antigravity plugin entry `AGENTS.md` (with Chinese originals preserved at `*.zh-CN.md`).
 - Installer language selection: `--lang en|zh-CN` (`install.ps1 -Lang`, `install.sh --lang`, `scripts/install-core.mjs --lang`) and `"language"` in `phaseleap.config.json` (precedence: CLI `--lang` > config `language` > installed language > default `"en"`). The selected language is always installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md` so client import paths stay unchanged.

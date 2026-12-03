@@ -191,7 +191,7 @@ phaseleap/
 │   ├── phaseleap-config.mjs         # 共享配置加载 / 默认值 / 校验
 │   └── antigravity-plugin/         # Antigravity 插件模板（AGENTS.md + AGENTS.zh-CN.md）
 ├── workflows/                      # commands/、agents/、skills/（按前缀安装）
-├── guides/                         # worktree 并行 / 主从编排 / 独立评审 / 模型分档
+├── guides/                         # worktree 并行 / 主从编排 / 独立评审 / 模型分档 / 知识文件化
 ├── demo/
 │   └── run-demo.mjs                # 1 分钟交互演示（git-guard + 门禁 dry-run）
 ├── docs/                           # 上手演示说明与早期真实数据（.md / .zh-CN.md）

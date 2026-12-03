@@ -191,7 +191,7 @@ phaseleap/
 │   ├── phaseleap-config.mjs         # shared config loader / defaults / validation
 │   └── antigravity-plugin/         # Antigravity plugin template (AGENTS.md + AGENTS.zh-CN.md)
 ├── workflows/                      # commands/, agents/, skills/ (installed with the prefix)
-├── guides/                         # worktrees, orchestration, independent review, model tiering
+├── guides/                         # worktrees, orchestration, independent review, model tiering, knowledge files
 ├── demo/
 │   └── run-demo.mjs                # 1-minute interactive demo (git-guard + gate dry-run)
 ├── docs/                           # demo walkthrough and early real-world results (.md / .zh-CN.md)
