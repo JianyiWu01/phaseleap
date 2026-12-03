@@ -133,7 +133,8 @@ export function lockTakeover(holder, { host, pid, now, staleHours, alive }) {
     return { takeover: false, why: `held by live pid ${holder.pid} on this host` };
   }
   // Another machine (shared state directory): its pid cannot be checked; the holder refreshes `at` every few minutes
-  // while it runs, so only a lock without a heartbeat for staleHours is taken over.
+  // while it runs, so only a lock without a heartbeat for staleHours is taken over. A future-dated heartbeat never
+  // triggers takeover (it may be a live peer whose clock is ahead); alert_after_hours (exit 4) surfaces stuck locks.
   return age > staleHours * 3600e3
     ? { takeover: true, why: `no heartbeat from ${holder.host || 'unknown host'} for ${(age / 3600e3).toFixed(1)}h` }
     : { takeover: false, why: `held by pid ${holder.pid} on ${holder.host || 'unknown host'}` };
@@ -153,11 +154,12 @@ function readLock(f) {
 /**
  * Single-instance lock: { pid, host, at, token }. A lock is taken over only when its holder is provably gone (see
  * lockTakeover): same host and the pid is dead or its heartbeat (`at`, refreshed every heartbeatMin while held) is older
- * than staleHours, or another host without a heartbeat for staleHours.
- * Takeovers are serialised by an O_EXCL claim file (gate.lock.takeover; a claim older than claimStaleMin is a crashed
- * contender's and is removed): under the claim the lock is re-read, renamed away, checked to be the lock judged stale,
- * and re-created with O_EXCL. A fresh start can only create the lock while no lock file exists, so two contenders can no
- * longer both believe they took over. Returns a release function, or null when the lock is held.
+ * than staleHours, or another host without a heartbeat for staleHours. A future-dated lock heartbeat is warned about and
+ * not taken over (to avoid stealing a live lock under clock skew).
+ * Takeovers are serialised by an O_EXCL claim file (gate.lock.takeover; a claim older than claimStaleMin or more than
+ * claimStaleMin in the future is removed): under the claim the lock is re-read, renamed away, checked to be the lock
+ * judged stale, and re-created with O_EXCL. A fresh start can only create the lock while no lock file exists, so two
+ * contenders can no longer both believe they took over. Returns a release function, or null when the lock is held.
  */
 export function acquireLock(dir, { staleHours = 4, heartbeatMin = 5, claimStaleMin = 10, now = Date.now(), host = os.hostname(), pid = process.pid, alive = pidAlive, log = () => {} } = {}) {
   fs.mkdirSync(dir, { recursive: true });
@@ -178,8 +180,14 @@ export function acquireLock(dir, { staleHours = 4, heartbeatMin = 5, claimStaleM
   if (!create()) {
     const holder = readLock(f);
     const d = lockTakeover(holder, { host, pid, now, staleHours, alive });
-    if (!d.takeover) return null;
-    const claim = claimTakeover(f, { now, claimStaleMin, token });
+    if (!d.takeover) {
+      const futureMs = holder && holder.at > 0 ? holder.at - now : 0;
+      if (futureMs > claimStaleMin * 60e3) {
+        log(`WARNING: lock heartbeat from ${holder.host || host} is in the future (${new Date(holder.at).toISOString()}, ${(futureMs / 60e3).toFixed(1)}m ahead of local clock; possible clock skew); not taking over`);
+      }
+      return null;
+    }
+    const claim = claimTakeover(f, { now, claimStaleMin, token, log });
     if (!claim) return null; // another contender is taking over right now
     try {
       const current = readLock(f);
@@ -215,9 +223,14 @@ export function acquireLock(dir, { staleHours = 4, heartbeatMin = 5, claimStaleM
   }
 }
 
-/** O_EXCL takeover claim next to the lock; returns a release function or null. A claim older than claimStaleMin is removed. */
-function claimTakeover(lockFile, { now, claimStaleMin, token }) {
+/**
+ * O_EXCL takeover claim next to the lock; returns a release function or null.
+ * A claim older than claimStaleMin is removed. A claim whose timestamp is more than claimStaleMin in the future
+ * (clock ahead on a crashed peer sharing state_dir) is treated as invalid with a warning and removed too.
+ */
+function claimTakeover(lockFile, { now, claimStaleMin, token, log = () => {} }) {
   const c = `${lockFile}.takeover`;
+  const maxMs = claimStaleMin * 60e3;
   const tryCreate = () => {
     try {
       const fd = fs.openSync(c, 'wx');
@@ -231,8 +244,19 @@ function claimTakeover(lockFile, { now, claimStaleMin, token }) {
   };
   if (!tryCreate()) {
     let at = 0;
-    try { at = Date.parse(JSON.parse(fs.readFileSync(c, 'utf8')).at) || fs.statSync(c).mtimeMs; } catch { try { at = fs.statSync(c).mtimeMs; } catch { at = 0; } }
-    if (now - at <= claimStaleMin * 60e3) return null;
+    let rawAt = null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(c, 'utf8'));
+      rawAt = parsed?.at;
+      at = Date.parse(rawAt) || fs.statSync(c).mtimeMs;
+    } catch {
+      try { at = fs.statSync(c).mtimeMs; } catch { at = 0; }
+    }
+    if (at - now > maxMs) {
+      log(`WARNING: ignoring future-dated takeover claim (${rawAt || new Date(at).toISOString()}, ${((at - now) / 60e3).toFixed(1)}m ahead of local clock); taking over`);
+    } else if (now - at <= maxMs) {
+      return null;
+    }
     try { fs.unlinkSync(c); } catch { /* someone else removed it */ }
     if (!tryCreate()) return null;
   }
@@ -246,7 +270,7 @@ function claimTakeover(lockFile, { now, claimStaleMin, token }) {
  * acquired=true clears it. Returns { since, waitedMs, alert } where alert = waited longer than alertHours, so a scheduler
  * gets a non-zero exit code instead of an endless series of silent "another round is running" exits.
  */
-export function trackLockWait(dir, { acquired, now = Date.now(), alertHours = 2 } = {}) {
+export function trackLockWait(dir, { acquired, now = Date.now(), alertHours = 4 } = {}) {
   const f = path.join(dir, 'gate.lock.waiting-since');
   if (acquired) {
     try { fs.unlinkSync(f); } catch { /* not waiting */ }

@@ -14,8 +14,9 @@ import { redact, registerSecret } from '../lib/redact.mjs';
  *   markResult(repoCfg, pull, r)  publish the verdict as a required check: Gitee review/test marks, GitHub check runs (App)
  *                                 or commit statuses (token).
  *                                 r = { decision, markReview, markTest, description }. Throws in shadow mode.
- *   resetMarks(repoCfg, n)        clear stale review AND test marks when a new head arrives (Gitee); no-op where marks are per
- *                                 commit (needsReset=false).
+ *   resetMarks(repoCfg, n, which) clear stale marks (Gitee): which = { review, test }, both by default (a new head clears
+ *                                 both; a verdict clears only the marks it does not give). No-op where marks are per commit
+ *                                 (needsReset=false).
  *   securityWarnings() / preflight(repoCfg)  start-up warnings (forgeable identity, other members able to mark).
  *                                 Throws in shadow mode.
  *

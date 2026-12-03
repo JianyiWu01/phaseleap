@@ -143,6 +143,74 @@ test('review.command for Claude Code: every value of a variadic flag is checked 
   assert.deepEqual(validateConfig(cmd([...HARDENED.filter((a) => a !== '--tools' && a !== 'Read,Grep,Glob'), '--tools=Read,Grep'])), []);
 });
 
+test('review.command for Claude Code: only allow-listed flags (review r3: short aliases, combined short flags, newer flags)', () => {
+  const cmd = (c) => base({ review: { enabled: true, command: c } });
+  // The README example is accepted as is.
+  const README = ['claude', '-p', '--output-format', 'json', '--json-schema', '{schema}', '--model', '{model}', '--restricted', '--safe-mode',
+    '--strict-mcp-config', '--tools', 'Read,Grep,Glob', '--no-session-persistence', '--append-system-prompt', '{system_prompt}',
+    '--max-budget-usd', '{max_budget_usd}', '--add-dir', '{code_dir}'];
+  assert.deepEqual(validateConfig(cmd(README)), []);
+  assert.deepEqual(validateConfig(cmd([...HARDENED.filter((a) => a !== '-p'), '--print', '--max-turns', '30'])), []);
+  assert.deepEqual(validateConfig(cmd([
+    'claude', '-p', '--output-format=json', '--restricted', '--safe-mode', '--strict-mcp-config',
+    '--tools=Read,Grep', '--no-session-persistence', '--add-dir={code_dir}', '--max-turns=20',
+  ])), [], 'valid --flag=value combination passes');
+  // Bypasses listed in review r3 (each used to return no error).
+  assert.ok(hasErr(cmd([...HARDENED, '-c']), /must not use -c/), '-c (= --continue)');
+  assert.ok(hasErr(cmd([...HARDENED, '-r', 'abc']), /must not use -r/), '-r abc (= --resume)');
+  assert.ok(hasErr(cmd(['claude', '-pc', ...HARDENED.slice(2)]), /must not use -c \(in combined short flags -pc/), '-pc split into -p + -c');
+  assert.ok(hasErr(cmd(['claude', '-cp', ...HARDENED.slice(2)]), /must not use -c \(in combined short flags -cp/), '-cp split into -c + -p');
+  assert.ok(hasErr(cmd(['claude', '-pp', ...HARDENED.slice(2)]), /--print appears 2 times/), '-pp split repeats --print');
+  assert.ok(hasErr(cmd([...HARDENED, '-rabc']), /must not use -r \(in combined short flags -rabc/), '-rabc');
+  for (const f of ['--plugin-url', '--from-pr', '--teleport', '--cloud', '--remote-control', '--continue', '--resume', '--ide', '--agents', '--mcp-config', '--setting-sources', '--plugin-dir', '--allowedTools', '--allowed-tools', '--disallowedTools', '--some-future-flag']) {
+    assert.ok(hasErr(cmd([...HARDENED, f]), new RegExp(`must not use ${f}`)), f);
+    assert.ok(hasErr(cmd([...HARDENED, `${f}=x`]), new RegExp(`must not use ${f}`)), `${f}=x`);
+  }
+  assert.ok(hasErr(cmd([...HARDENED, '--']), /must not use -- \(/), 'a bare -- is refused too');
+  // --permission-mode is refused for every value (same as main).
+  for (const m of ['default', 'plan', 'dontAsk', 'bypassPermissions', 'acceptEdits', 'auto']) {
+    assert.ok(hasErr(cmd([...HARDENED, '--permission-mode', m]), /must not use --permission-mode/), `--permission-mode ${m}`);
+    assert.ok(hasErr(cmd([...HARDENED, `--permission-mode=${m}`]), /must not use --permission-mode/), `--permission-mode=${m}`);
+  }
+  assert.ok(hasErr(cmd([...HARDENED, '--permission-mode']), /must not use --permission-mode/), 'bare --permission-mode');
+  // Aliases count as the same flag.
+  assert.ok(hasErr(cmd([...HARDENED, '--print']), /--print appears 2 times/), '-p and --print');
+});
+
+test('review.command for Claude Code: wrapper arguments use a dedicated small allow-list', () => {
+  const cmd = (c) => base({ review: { enabled: true, command: c } });
+  const tail = HARDENED.slice(1);
+  // Allowed wrappers and wrapper flags.
+  assert.deepEqual(validateConfig(cmd(['npx', '@anthropic-ai/claude-code', ...tail])), [], 'npx bare allowed');
+  assert.deepEqual(validateConfig(cmd(['npx', '-y', '@anthropic-ai/claude-code', ...tail])), [], 'npx -y @anthropic-ai/claude-code -p --output-format json ... allowed');
+  assert.deepEqual(validateConfig(cmd(['npx', '--yes', '@anthropic-ai/claude-code', ...tail])), [], 'npx --yes allowed');
+  assert.deepEqual(validateConfig(cmd(['bunx', '@anthropic-ai/claude-code', ...tail])), [], 'bunx without flags allowed');
+  assert.deepEqual(validateConfig(cmd(['pnpm', 'dlx', '@anthropic-ai/claude-code', ...tail])), [], 'pnpm dlx without flags allowed');
+  assert.deepEqual(validateConfig(cmd(['node', '/opt/bin/claude.mjs', ...tail])), [], 'node without flags allowed');
+  assert.deepEqual(validateConfig(cmd(['node', '--no-warnings', '/opt/node_modules/@anthropic-ai/claude-code/cli.js', ...tail])), [], 'node --no-warnings allowed');
+  assert.deepEqual(validateConfig(cmd(['node', '--no-warnings', '/opt/bin/claude.mjs', ...tail])), [], 'node --no-warnings + claude.mjs allowed');
+  // Disallowed wrapper flags (shell / code execution / module preloading / extra bunx flags).
+  assert.ok(hasErr(cmd(['npx', '-c', 'claude --dangerously-skip-permissions', '@anthropic-ai/claude-code', ...tail]), /wrapper "npx" must not use "-c"/), 'npx -c refused');
+  assert.ok(hasErr(cmd(['npx', '--call', 'evil', '@anthropic-ai/claude-code', ...tail]), /wrapper "npx" must not use "--call"/), 'npx --call refused');
+  assert.ok(hasErr(cmd(['npx', '--call=evil', '@anthropic-ai/claude-code', ...tail]), /wrapper "npx" must not use "--call=evil"/), 'npx --call= refused');
+  assert.ok(hasErr(cmd(['bunx', '--bun', '@anthropic-ai/claude-code', ...tail]), /wrapper "bunx" must not use "--bun"/), 'bunx takes no wrapper flags');
+  assert.ok(hasErr(cmd(['pnpm', 'dlx', '--package=x', '@anthropic-ai/claude-code', ...tail]), /wrapper "pnpm dlx" must not take arguments/), 'pnpm dlx takes no extra flags');
+  assert.ok(hasErr(cmd(['node', '-e', 'require("child_process")', 'claude', ...tail]), /wrapper "node" must not use "-e"/), 'node -e refused');
+  assert.ok(hasErr(cmd(['node', '--eval', 'process.exit(0)', 'claude', ...tail]), /wrapper "node" must not use "--eval"/), 'node --eval refused');
+  assert.ok(hasErr(cmd(['node', '--eval=1', 'claude', ...tail]), /wrapper "node" must not use "--eval=1"/), 'node --eval= refused');
+  assert.ok(hasErr(cmd(['node', '--import', './x.mjs', 'claude', ...tail]), /wrapper "node" must not use "--import"/), 'node --import refused');
+  assert.ok(hasErr(cmd(['node', '--import=./x.mjs', 'claude', ...tail]), /wrapper "node" must not use "--import=\.\/x\.mjs"/), 'node --import= refused');
+  assert.ok(hasErr(cmd(['node', '--require', './x.js', 'claude', ...tail]), /wrapper "node" must not use "--require"/), 'node --require refused');
+  assert.ok(hasErr(cmd(['node', '--require=./x.js', 'claude', ...tail]), /wrapper "node" must not use "--require=\.\/x\.js"/), 'node --require= refused');
+  assert.ok(hasErr(cmd(['node', '-r', './x.js', 'claude', ...tail]), /wrapper "node" must not use "-r"/), 'node -r refused');
+  assert.ok(hasErr(cmd(['sh', '-c', 'claude', ...tail]), /wrapper "sh" is not allowed/), 'unknown wrapper refused');
+  // Disallowed Claude Code flags after allowed wrappers are still refused.
+  assert.ok(hasErr(cmd(['npx', '-y', '@anthropic-ai/claude-code', '-p', '-c', ...tail.slice(1)]), /must not use -c/), 'npx -y still refuses -c after package');
+  assert.ok(hasErr(cmd(['bunx', '@anthropic-ai/claude-code', ...tail, '-c']), /must not use -c/), 'bunx still refuses -c after package');
+  assert.ok(hasErr(cmd(['node', '--no-warnings', '/opt/node_modules/@anthropic-ai/claude-code/cli.js', ...tail, '--continue']), /must not use --continue/), 'node wrapper still refuses disallowed claude flags');
+  assert.ok(hasErr(cmd(['claude', '-c', '--model', 'claude', ...tail]), /must not use -c/), 'repeating claude later cannot skip flags after the first match');
+});
+
 test('new keys: allow_domains checked at load, human_exit_code, max_missing_tests, reset_on_new_head defaults to true', () => {
   assert.ok(hasErr(base({ sandbox: { egress_proxy: { allow_domains: ['registry.npmjs.org', 'evil.com:443'] } } }), /invalid domain "evil.com:443"/));
   assert.ok(hasErr(base({ sandbox: { egress_proxy: { allow_domains: ['*.example.com'] } } }), /invalid domain/));
@@ -188,5 +256,5 @@ test('lock settings: positive numbers, heartbeat well inside the stale window, d
   assert.ok(hasErr(base({ lock: { alert_after_hours: 0 } }), /lock.alert_after_hours must be a positive number/));
   assert.ok(hasErr(base({ lock: { stale_hours: 0.1, heartbeat_min: 5 } }), /heartbeat_min must be at most a third/));
   assert.ok(hasErr(base({ lock: { bogus: 1 } }), /lock: unknown key bogus/));
-  assert.deepEqual(normalizeConfig(base(), path.resolve('/tmp/x')).lock, { stale_hours: 4, heartbeat_min: 5, alert_after_hours: 2 });
+  assert.deepEqual(normalizeConfig(base(), path.resolve('/tmp/x')).lock, { stale_hours: 4, heartbeat_min: 5, alert_after_hours: 4 });
 });

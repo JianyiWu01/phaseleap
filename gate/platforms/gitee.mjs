@@ -156,12 +156,12 @@ export class GiteePlatform extends PlatformBase {
     return { marked: { review: !!r.markReview, test: !!r.markTest } };
   }
 
-  /** Clear both marks (review via assignees, test via testers). */
-  async resetMarks(repoCfg, n) {
+  /** Clear the selected marks (review via assignees, test via testers); both by default. */
+  async resetMarks(repoCfg, n, { review = true, test = true } = {}) {
     this.noShadow(`resetting marks on PR !${n}`);
-    await this.send(repoCfg, 'PATCH', `${this.repoPath(repoCfg)}/pulls/${Number(n)}/assignees`, { reset_all: 'true' }, `PR !${n} reset review state`);
-    await this.send(repoCfg, 'PATCH', `${this.repoPath(repoCfg)}/pulls/${Number(n)}/testers`, { reset_all: 'true' }, `PR !${n} reset test state`);
-    return { reset: { review: true, test: true } };
+    if (review) await this.send(repoCfg, 'PATCH', `${this.repoPath(repoCfg)}/pulls/${Number(n)}/assignees`, { reset_all: 'true' }, `PR !${n} reset review state`);
+    if (test) await this.send(repoCfg, 'PATCH', `${this.repoPath(repoCfg)}/pulls/${Number(n)}/testers`, { reset_all: 'true' }, `PR !${n} reset test state`);
+    return { reset: { review: !!review, test: !!test } };
   }
 
   /** Start-up checks for one repository: the gate account must be the only reviewer and tester. Returns warnings[]. */

@@ -120,6 +120,29 @@ export function markingAllowed({ mode, canWrite, dryRun }) {
   return mode === 'live' && (canWrite || dryRun);
 }
 
+/**
+ * Which PR-level marks to clear before marking a verdict (pure): only the marks this verdict does not give.
+ *   test:   cleared whenever the verdict does not mark tests (!result.markTest: fail, human, and a pass or test_only
+ *           that leaves "tests passed" unmarked: unaccepted baseline, base failed the same way, missing tests).
+ *   review: cleared when this verdict does not mark review (!result.markReview) AND either the gate itself previously
+ *           marked review (record.markedReview) or AI review is required and the PR failed (reviewRequired && fail).
+ *           A maintainer's pre-existing review mark is left intact on test_only and human (and when ai_review is off).
+ */
+export function marksToReset(result, { record = null, reviewRequired = false } = {}) {
+  const gateMarkedReview = Boolean(record?.markedReview);
+  const clearReview = !result.markReview && (gateMarkedReview || (Boolean(reviewRequired) && result.decision === 'fail'));
+  return { review: clearReview, test: !result.markTest };
+}
+
+/** Preserve gate-written mark flags across same-head silent retries (and errors before publishing). */
+function carriedMarks(record, headSha, cur = { review: false, test: false }) {
+  const same = record?.head === headSha;
+  const markedReview = Boolean(cur.review || (same && record.markedReview));
+  const markedTest = Boolean(cur.test || (same && record.markedTest));
+  const marked = Boolean(markedReview || markedTest || (same && record.marked));
+  return { marked, markedReview, markedTest };
+}
+
 function makeWorkspace(cfg, repoCfg, platform) {
   return new Workspace({
     workDir: cfg.work_dir, repo: repoCfg.key, base: repoCfg.base,
@@ -132,12 +155,13 @@ async function processPr({ cfg, opts, repoCfg, platform, store, ws, sandbox, pr,
   const repo = repoCfg.key;
   const n = pr.number;
   const headSha = pr.headSha;
-  const record = store.getPr(repo, n);
+  let record = store.getPr(repo, n);
   const sp = shouldProcess(record, headSha, mode, { force: opts.force });
   if (!sp.run) { log(`PR ${n} head ${String(headSha).slice(0, 8)} skipped: ${sp.why}`); return { skipped: true }; }
   log(`PR ${n} "${pr.title}" by ${pr.author || '?'} head ${headSha.slice(0, 8)} start (${sp.why}, mode ${opts.dryRun ? 'dry-run/' : ''}${mode})`);
 
   const canWrite = repoCfg.write_enabled === true;
+  const reviewRequired = repoCfg.ai_review !== false;
   const title = cfg.comment.title;
   let commentId = record?.commentId ?? null;
   const say = async (body) => {
@@ -152,11 +176,12 @@ async function processPr({ cfg, opts, repoCfg, platform, store, ws, sandbox, pr,
   const marks = { review: false, test: false };
   const publish = async (result) => {
     if (!markingAllowed({ mode, canWrite, dryRun: opts.dryRun })) return;
-    // Platforms whose marks live on the PR (Gitee): every verdict other than pass (test_only, fail, human) first clears both
-    // marks, so a mark left by an earlier verdict (e.g. a --force re-check of the same head that now fails) never outlives
-    // it. A pass does not reset: with the AI review off, the review mark belongs to people. Independent of reset_on_new_head.
+    // Platforms whose marks live on the PR (Gitee): before marking, clear each mark this verdict does not give (see
+    // marksToReset), so a mark left by an earlier verdict on the same head (e.g. a --force re-check after the base moved)
+    // never outlives it. Independent of reset_on_new_head.
     // GitHub needs nothing here: markResult() rewrites both check runs / statuses (failure or in_progress) every time.
-    if (platform.needsReset && result.decision !== 'pass') await platform.resetMarks(repoCfg, n);
+    const which = marksToReset(result, { record, reviewRequired });
+    if (platform.needsReset && (which.review || which.test)) await platform.resetMarks(repoCfg, n, which);
     const summary = result.reasons.map((r) => `- ${mdInline(reasonText(r))}`).join('\n');
     const r = await platform.markResult(repoCfg, pr, { decision: result.decision, markReview: result.markReview, markTest: result.markTest, description: `${title}: ${result.decision}`, summary });
     if (!opts.dryRun) { marks.review = !!r?.marked?.review; marks.test = !!r?.marked?.test; }
@@ -170,7 +195,10 @@ async function processPr({ cfg, opts, repoCfg, platform, store, ws, sandbox, pr,
     if (priorPassOnOtherHead(record, headSha) && platform.needsReset && repoCfg.reset_on_new_head && markingAllowed({ mode, canWrite, dryRun: opts.dryRun })) {
       try {
         await platform.resetMarks(repoCfg, n);
-        if (!opts.dryRun) store.putPr(repo, n, { ...record, marked: false, markedReview: false, markedTest: false, revoked: { from: record.head, at: new Date().toISOString() } });
+        if (!opts.dryRun) {
+          record = { ...record, marked: false, markedReview: false, markedTest: false, revoked: { from: record.head, at: new Date().toISOString() } };
+          store.putPr(repo, n, record);
+        }
       } catch (e) {
         // The old marks are still on the PR: do not evaluate (and overwrite the record of) the new head until they are gone.
         log(`PR ${n} resetting the marks of head ${String(record.head).slice(0, 8)} failed (${e.message}); skipped this round, retried next round`);
@@ -207,7 +235,6 @@ async function processPr({ cfg, opts, repoCfg, platform, store, ws, sandbox, pr,
     let review = null;
     let result;
     const notes = [];
-    const reviewRequired = repoCfg.ai_review !== false;
     if (merged.conflict) {
       result = decide({ conflict: true, t, baseName: repoCfg.base });
       notes.push(t('note.conflict_files', { files: listSome(merged.conflictFiles, 10, t) }));
@@ -265,7 +292,7 @@ async function processPr({ cfg, opts, repoCfg, platform, store, ws, sandbox, pr,
       const nr = nextRetry(record, headSha, cfg.retry);
       if (!nr.final) {
         log(`PR ${n} environment problem, attempt ${nr.attempts}, silent retry after ${nr.nextAt} (no comment, no mark)`);
-        put({ decision: 'retry', attempts: nr.attempts, nextAt: nr.nextAt, base: baseSha, marked: false, wrote: canWrite });
+        put({ decision: 'retry', attempts: nr.attempts, nextAt: nr.nextAt, base: baseSha, ...carriedMarks(record, headSha), wrote: canWrite });
         return { decision: 'retry', checks, review, result };
       }
       notes.push(t('note.retries', { n: nr.attempts }));
@@ -345,15 +372,15 @@ async function processRepo({ cfg, opts, repoCfg, platform, store, sandbox, log, 
       const canWrite = repoCfg.write_enabled === true;
       const recordMode = canWrite ? mode : 'silent';
       const marks = e.marks || { review: false, test: false };
-      const markState = { marked: marks.review || marks.test, markedReview: marks.review, markedTest: marks.test };
       results.push({ pr: pr.number, decision: 'error' });
       try {
         const prev = store.getPr(repo, pr.number);
+        const markState = carriedMarks(prev, pr.headSha, marks);
         if (isEnvError(e)) {
           const nr = nextRetry(prev, pr.headSha, cfg.retry);
           if (!nr.final) {
             log(`PR ${pr.number} environment error, attempt ${nr.attempts}, silent retry after ${nr.nextAt}`);
-            if (!opts.dryRun) store.putPr(repo, pr.number, { head: pr.headSha, mode: recordMode, decision: 'retry', attempts: nr.attempts, nextAt: nr.nextAt, ...markState, at: new Date().toISOString() });
+            if (!opts.dryRun) store.putPr(repo, pr.number, { head: pr.headSha, mode: recordMode, decision: 'retry', attempts: nr.attempts, nextAt: nr.nextAt, ...markState, ...(prev?.commentId ? { commentId: prev.commentId } : {}), at: new Date().toISOString() });
             continue;
           }
         }
@@ -382,7 +409,7 @@ async function acceptBaseline(cfg, opts) {
   if (!repoCfg) throw new Error(`no repository ${opts.repo} in the config`);
   const checks = repoCfg.checks.filter((c) => c.type === 'junit' && (!opts.check || c.id === opts.check));
   if (!checks.length) { log(`repo ${opts.repo} has no junit check${opts.check ? ` with id=${opts.check}` : ''}`); return 2; }
-  const release = acquireLock(cfg.state_dir, lockOpts(cfg));
+  const release = acquireLock(cfg.state_dir, { log, ...lockOpts(cfg) });
   if (!release) { log('another gate round is running, exiting'); return 1; }
   let rc = 0;
   try {
@@ -502,14 +529,28 @@ async function probeEgressProxy(sb, image) {
 /**
  * allow_fake_ip_dns is only accepted where DNS really answers allowed domains with 198.18/15 addresses (the proxy then
  * cannot tell an allowed name resolving to a private address; that protection moves to the host proxy). Returns true when
- * the setting is consistent with this machine's DNS. lookup: injectable for tests.
+ * the setting is consistent with this machine's DNS. Every allowed domain is resolved: proxies often keep some names out of
+ * fake-ip (fake-ip-filter), so the environment counts as fake-ip as soon as any one domain answers with fake-ip addresses
+ * only; it is "not fake-ip" only when none does. lookup: injectable for tests.
  */
 export async function checkFakeIpDns(egressCfg, log = console.log, lookup = (d) => dns.lookup(d, { all: true, family: 4 })) {
-  const domain = egressCfg?.allow_domains?.[0];
-  if (!domain) return true;
-  let addresses = null;
-  try { addresses = (await lookup(domain)).map((a) => a.address); } catch { addresses = null; }
-  const v = fakeIpDnsVerdict({ allowFakeIp: egressCfg.allow_fake_ip_dns === true, domain, addresses });
+  const domains = egressCfg?.allow_domains || [];
+  if (!domains.length) return true;
+  const allowFakeIp = egressCfg.allow_fake_ip_dns === true;
+  const answers = [];
+  for (const domain of domains) {
+    let addresses = null;
+    try { addresses = (await lookup(domain)).map((a) => a.address); } catch { addresses = null; }
+    const v = fakeIpDnsVerdict({ allowFakeIp, domain, addresses });
+    if (v.fake) { log(`[selfcheck] fake-ip DNS: ${v.ok ? '' : 'FAIL: '}${v.message}`); return v.ok; }
+    answers.push({ domain, addresses });
+  }
+  const answered = answers.filter((a) => a.addresses);
+  const v = fakeIpDnsVerdict({
+    allowFakeIp,
+    domain: answers.map((a) => a.domain).join(', '),
+    addresses: answered.length ? answered.flatMap((a) => a.addresses) : null,
+  });
   log(`[selfcheck] fake-ip DNS: ${v.ok ? '' : 'FAIL: '}${v.message}`);
   return v.ok;
 }
@@ -580,7 +621,7 @@ async function probePg(sb, image) {
  * The self-check takes the gate lock too, so a polling round's sweep cannot remove its containers and vice versa.
  * Waits up to waitMin minutes; returns null on timeout (exit code 3: not a self-check failure).
  */
-export async function acquireLockWaiting(dir, { waitMin = 150, pollSec = 30, log = console.log, lock = {}, acquire = (d) => acquireLock(d, lock), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function acquireLockWaiting(dir, { waitMin = 150, pollSec = 30, log = console.log, lock = {}, acquire = (d) => acquireLock(d, { log, ...lock }), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const deadline = Date.now() + waitMin * 60e3;
   let release = acquire(dir);
   let n = 0;
@@ -594,7 +635,7 @@ export async function acquireLockWaiting(dir, { waitMin = 150, pollSec = 30, log
 }
 
 async function selfcheck(cfg) {
-  const release = await acquireLockWaiting(cfg.state_dir, { lock: lockOpts(cfg) });
+  const release = await acquireLockWaiting(cfg.state_dir, { log: console.log, lock: { log: console.log, ...lockOpts(cfg) } });
   if (!release) { console.log('[selfcheck] timed out waiting for the gate lock: another round is still running; self-check not executed (exit 3, not a failure)'); return 3; }
   try {
     return await selfcheckLocked(cfg);

@@ -107,7 +107,7 @@
   - `baseline: true` 的 `cmd` 检查之所以通过，只是因为目标分支以同样方式失败。「目标分支也坏了」从来不能证明 PR 没问题；请修好目标分支，或由维护者手动打测试标记。
 - **环境类问题**（Docker 挂了、网络、`egress` 步骤里的 registry 或代理错误、超时、基线不健康、评审 CLI 非零退出或超时）先**静默**重试：不评论、不打标记。`retry.max_attempts` 计入所有尝试；默认 `3` 时，第 1、2 次静默，第 3 次评论。等待时间取自 `retry.backoff_minutes`（默认 `[10, 30, 90]`，最后一个值重复使用）。
 - **新推送**：状态按 head SHA 记录。Gitee（及 `local`）的标记挂在 PR 上而不是 commit 上，所以**每轮一开始**、在任何拉取和检查之前，gate 先比对所有已打过标记的 PR 的当前 head，一旦变化立即撤销**审查和测试两个**标记（`reset_on_new_head`，默认 `true`）；撤销失败下一轮重试。随后重新检查该 PR，评论说明旧的通过已失效。同时请打开 Gitee 自带的重置设置，见 [Gitee 设置](#gitee-设置)。GitHub 的 check run 挂在 commit 上，新 head 天然没有。
-- **非通过判定先清旧标记**：Gitee（及 `local`）上，凡不是 `pass` 的判定（`test_only`、`fail`、`human`），都先撤销两个标记，再只打新判定允许的标记，所以同一 head 上早先判定留下的标记（例如 `--force` 重判后变成失败）不会残留。这一步不受 `reset_on_new_head` 影响；AI 评审关闭时，人打的审查标记也会被清掉（这样的 PR 本来就需要重新看）。`pass` 从不撤销。GitHub 上每次判定都会重写两个 check run（失败或进行中）。
+- **每次判定只清掉它不给的标记**：Gitee（及 `local`）上，打标记之前，gate 按标分别撤销，让同一 head 上早先判定留下的标记（例如目标分支前移后 `--force` 重判）不会残留。只要新判定不打「测试通过」就撤销测试标记（`testers`），包括不打测试标记的 `pass` 或 `test_only`（没有已接受的基线、目标分支同样失败、测试缺失）、`fail` 与 `human`。审查标记（`assignees`）只在新判定不打审查标记**且**满足以下之一时才撤销：gate 自己此前打过审查标记（`markedReview`），或该仓库要求 AI 评审且新判定为 `fail`；因此 `test_only`、`human` 以及 `ai_review: false` 的仓库在 gate 未打过审查标记时，都会保留维护者先打的审查标记。这一步不受 `reset_on_new_head` 影响。GitHub 上每次判定都会重写两个 check run（失败或进行中）。
 - **评论**：GitHub 和 Gitee 上每个 PR 都只保留**一条** gate 评论并原地更新。gate 在状态里记住评论 id；记不到时找带隐藏标记**且**作者是 gate 自身身份（App 机器人 `<slug>[bot]` 或 token 所属账号）的评论。别人写的带标记评论绝不会被编辑；gate 读不到自身身份时宁可发新评论也不编辑。
 
 ---
@@ -226,7 +226,7 @@ Gitee 没有只有 gate 能写的、挂在 commit 上的检查；「审查通过
 - 代码**只**通过 `{code_dir}` 作为只读附加目录传入：阶段 1 是目标分支检出，阶段 2 是合并预览。`{cwd}` 是临时目录，从不是 PR 目录。（`{add_dir}` 保留为 `{code_dir}` 的别名。）
 - 环境变量经过清洗（去掉 token、密钥、云厂商与 AI 服务商变量）；`env_passthrough` 只加回你列出的。
 
-**Claude Code**（argv 前四项中有 `claude` 可执行文件或 `@anthropic-ai/claude-code` 包，所以 `npx`/`bunx`/`node` 包装也算）：除非命令带有 `--restricted`、`--safe-mode`、`--strict-mcp-config`、`--no-session-persistence`、限定为 `Read`/`Grep`/`Glob` 的 `--tools`，且 `--add-dir` 只跟 `{code_dir}`，否则 gate **拒绝加载配置**（即使评审处于关闭状态）。每个参数只允许出现一次，参数之后直到下一个以 `-` 开头的参数之前的全部取值都会检查（所以 `--tools Read Write`、第二个 `--tools`、`--add-dir {code_dir} /home` 都会被拒绝）。它还拒绝 `--dangerously-skip-permissions`、`--allowedTools`、`--permission-mode`、`--mcp-config`、`--settings`、`--setting-sources`、`--plugin-dir`、`--agents`、`--continue`、`--resume`、`--ide`。完整命令：
+**Claude Code**（argv 前四项中有 `claude` 可执行文件或 `@anthropic-ai/claude-code` 包，所以 `npx`/`bunx`/`node` 包装也算）：除非该 `claude` / `@anthropic-ai/claude-code` 项之后的参数带有 `--restricted`、`--safe-mode`、`--strict-mcp-config`、`--no-session-persistence`、限定为 `Read`/`Grep`/`Glob` 的 `--tools`，且 `--add-dir` 只跟 `{code_dir}`，否则 gate **拒绝加载配置**（即使评审处于关闭状态）。该项之前的包装器参数使用单独的小允许表：`npx` 只允许 `-y`/`--yes`，`bunx`（及 `pnpm dlx`）不允许额外参数，`node` 只允许 `--no-warnings`；其余包装器或参数（例如 `npx -c`/`--call`、`node -e`/`--eval`/`--import`/`--require`/`-r`）一律拒绝。每个 Claude Code 参数只允许出现一次，参数之后直到下一个以 `-` 开头的参数之前的全部取值都会检查（所以 `--tools Read Write`、第二个 `--tools`、`--add-dir {code_dir} /home` 都会被拒绝）。其余 Claude Code 参数一律拒绝：只接受 `-p`/`--print`、`--output-format`、`--json-schema`、`--model`、`--tools`、`--add-dir`、`--append-system-prompt`、`--system-prompt`、`--max-budget-usd`、`--max-turns` 和四个加固参数。所以 `--permission-mode`、`--dangerously-skip-permissions`、`--allowedTools`、`--mcp-config`、`--settings`、`--plugin-dir`、`--agents`、`--continue`/`-c`、`--resume`/`-r`、远程或会话类参数，以及 Claude Code 以后新增的任何参数都会被拒绝；`-pc` 这类组合短参数会拆开逐个检查（只允许 `-p`，因此 `-pc`、`-pp` 都会被拒绝）。完整命令：
 
 ```json
 ["claude", "-p", "--output-format", "json", "--json-schema", "{schema}", "--model", "{model}", "--restricted", "--safe-mode",
@@ -267,7 +267,7 @@ Gitee 没有只有 gate 能写的、挂在 commit 上的检查；「审查通过
 | `retry.backoff_minutes` | number[] | `[10, 30, 90]` | 第 2、3……次尝试前的等待；最后一个值重复使用。 |
 | `lock.stale_hours` | number | `4` | 心跳超过这个时长未刷新的锁会被接管（同一主机：即使进程号还活着也接管，此时是进程号被复用或 gate 卡死；其他主机：一律按心跳）。 |
 | `lock.heartbeat_min` | number | `5` | 运行中的一轮多久刷新一次锁；最多为 `stale_hours` 的三分之一。 |
-| `lock.alert_after_hours` | number | `2` | 连续拿不到锁超过这个时长时，`--once` 以退出码 `4` 而不是 `0` 退出（见[定时运行](#定时运行)）。 |
+| `lock.alert_after_hours` | number | `4` | 连续拿不到锁超过这个时长时，`--once` 以退出码 `4` 而不是 `0` 退出（见[定时运行](#定时运行)）。请设得比最长一轮的耗时更长（大致为：每轮 PR 数 x（2 x `review.timeout_sec` + 各检查超时）），否则一轮正常但耗时长的运行也会触发告警。 |
 | `author_allowlist` | string[] | `[]` | PR 作者登录名（不区分大小写），只有这些人的 PR 会被拉取、评审和运行。仓库级列表覆盖它。空 = 谁都不放行。 |
 | `comment.title` | string | `"phaseleap-gate"` | 评论标题与页脚中的名字。 |
 | `comment.maintainer` | string | `""`（显示为「维护者」） | 「需维护者处理」指引里点名的对象。 |
@@ -303,7 +303,7 @@ Gitee 没有只有 gate 能写的、挂在 commit 上的检查；「审查通过
 | `env_allow` | `[]` | 额外允许检查设置的大写变量名（看起来敏感的名字一律拒绝）。 |
 | `egress_proxy.image` | `ubuntu/squid@sha256:...`（固定 digest） | `egress` 步骤使用的代理镜像。 |
 | `egress_proxy.allow_domains` | `registry.npmjs.org`、`pypi.org`、`files.pythonhosted.org` | 经代理可访问 443 端口的域名。设置后整体替换默认列表；不能为空，每项必须是纯主机名（不带协议、端口、路径或通配符），加载配置时校验。 |
-| `egress_proxy.allow_fake_ip_dns` | `false` | `true` 时把 `198.18/15`（仅此一段）从代理拒绝列表中移除。仅用于 DNS 经本地代理、返回该网段 fake IP 的机器（否则自检的出网探测会失败）。`--sandbox-selfcheck` 会解析第一个允许域名，若此项为 `true` 但解析结果不全在 `198.18/15` 内则**判失败**；轮询时只告警。豁免范围保持最窄：IP 字面量和 `allow_domains` 之外的域名在它之前就被拒绝，其他私网段照旧拒绝。**残余风险**：开启后 squid 只能看到 fake IP，看不到真实目标，「允许的域名解析到内网就拒绝」这一条随之失效，内网拦截只能靠回答 fake-ip DNS 的宿主代理。请在该代理上对来自 Docker 的流量拒绝私网、回环、链路本地和云元数据目标（`10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`、`100.64/10`、`fc00::/7`、`fe80::/10`），或者把 gate 跑在没有 fake-ip DNS 的机器上。 |
+| `egress_proxy.allow_fake_ip_dns` | `false` | `true` 时把 `198.18/15`（仅此一段）从代理拒绝列表中移除。仅用于 DNS 经本地代理、返回该网段 fake IP 的机器（否则自检的出网探测会失败）。`--sandbox-selfcheck` 会逐个解析 `allow_domains` 中的全部域名（只要任一允许域名的解析结果全在 `198.18/15` 内即认定为 fake-ip 环境），若此项为 `true` 但全部域名都不是 fake-ip 则**判失败**；轮询时只告警。豁免范围保持最窄：IP 字面量和 `allow_domains` 之外的域名在它之前就被拒绝，其他私网段照旧拒绝。**残余风险**：开启后 squid 只能看到 fake IP，看不到真实目标，「允许的域名解析到内网就拒绝」这一条随之失效，内网拦截只能靠回答 fake-ip DNS 的宿主代理。请在该代理上对来自 Docker 的流量拒绝私网、回环、链路本地和云元数据目标（`10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`、`100.64/10`、`fc00::/7`、`fe80::/10`），或者把 gate 跑在没有 fake-ip DNS 的机器上。 |
 | `pg.image` | `postgres:16-bookworm@sha256:...`（固定 digest） | `pg` 服务的镜像。 |
 | `pg.pre_roles` | `[]` | 测试前创建的 NOLOGIN 角色（供迁移 `GRANT`）。 |
 | `proxy_memory`、`proxy_pids_limit` | `"256m"`、`256` | 代理容器的限制。 |
@@ -496,9 +496,9 @@ node gate/docker/build-image.mjs --no-pull                         # 使用本�
 
 ## 定时运行
 
-用定时器调用 `--once`，或不加 `--once` 作为常驻进程运行。单实例锁（`state_dir` 里的 `gate.lock`）保证重叠运行是安全的：一轮在跑时第二轮会立即退出。锁里记录进程号和主机名，每 5 分钟刷新一次（`lock.heartbeat_min`）。同一主机上，持锁进程已不存在时接管；进程号还活着但锁 4 小时未刷新（`lock.stale_hours`：崩溃后进程号被别的进程复用，或 gate 卡死）也接管；来自其他主机的锁（共享状态目录）只有 4 小时未刷新才接管。接管由一个独占的认领文件（`gate.lock.takeover`，认领者崩溃时 10 分钟后失效）串行化，两轮不可能同时接管同一把过期锁；每轮只删除自己的锁。
+用定时器调用 `--once`，或不加 `--once` 作为常驻进程运行。单实例锁（`state_dir` 里的 `gate.lock`）保证重叠运行是安全的：一轮在跑时第二轮会立即退出。锁里记录进程号和主机名，每 5 分钟刷新一次（`lock.heartbeat_min`）。同一主机上，持锁进程已不存在时接管；进程号还活着但锁 4 小时未刷新（`lock.stale_hours`：崩溃后进程号被别的进程复用，或 gate 卡死）也接管；来自其他主机的锁（共享状态目录）只有 4 小时未刷新才接管。锁本身的心跳时间若在未来（疑似时钟不一致），**不会**触发接管（仅记一条告警日志）；如果持锁方确实卡住，会由 `lock.alert_after_hours` 以退出码 `4` 兜底告警。接管由一个独占的认领文件（`gate.lock.takeover`，认领者崩溃时 10 分钟后失效；时间戳在未来超过 10 分钟的认领同样视为无效并记一条告警日志）串行化，两轮不可能同时接管同一把过期锁；每轮只删除自己的锁。
 
-**`--once` 的退出码**：`0` 本轮完成，或另一轮持有锁；`1` 出错；`2` 沙箱或镜像不可用（自检、`--accept-baseline`）；`3` 自检没能及时拿到锁；`4` 连续拿不到锁的时长超过 `lock.alert_after_hours`（默认 2 小时；首次拿不到的时间记在 `state_dir/gate.lock.waiting-since`）。让定时器对任何非 0 退出码告警。不加 `--once` 时 gate 在内部循环，这些退出码只写日志。
+**`--once` 的退出码**：`0` 本轮完成，或另一轮持有锁；`1` 出错；`2` 沙箱或镜像不可用（自检、`--accept-baseline`）；`3` 自检没能及时拿到锁；`4` 连续拿不到锁的时长超过 `lock.alert_after_hours`（默认 4 小时，请设得比最长一轮更长；首次拿不到的时间记在 `state_dir/gate.lock.waiting-since`）。让定时器对任何非 0 退出码告警。不加 `--once` 时 gate 在内部循环，这些退出码只写日志。
 
 **Windows 计划任务**（每 15 分钟，以有 Docker 权限和 token 变量的账号运行）：
 

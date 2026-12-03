@@ -121,3 +121,46 @@ test('fake-ip DNS: the range predicate and the allow_fake_ip_dns verdict', async
   assert.ok(lines.indexOf('http_access deny ip_literal') < lines.indexOf('http_access deny !allowed'));
   assert.ok(lines.indexOf('http_access deny !allowed') < lines.indexOf('http_access deny to_private'));
 });
+
+test('checkFakeIpDns: resolves every allow_domain; any fake-ip domain counts as fake-ip', async () => {
+  const fake = [ip4(198, 18, 0, 21)];
+  const real = [ip4(104, 16, 1, 34)];
+  const byDomain = (map) => async (d) => {
+    if (map[d] instanceof Error) throw map[d];
+    return (map[d] || []).map((address) => ({ address, family: 4 }));
+  };
+  // First domain returns real IP (e.g. in proxy fake-ip-filter), second returns fake-ip -> treated as fake-ip environment.
+  const logs1 = [];
+  const ok1 = await checkFakeIpDns(
+    { allow_domains: ['registry.npmjs.org', 'pypi.org'], allow_fake_ip_dns: true },
+    (m) => logs1.push(m),
+    byDomain({ 'registry.npmjs.org': real, 'pypi.org': fake }),
+  );
+  assert.equal(ok1, true, 'second domain fake-ip justifies allow_fake_ip_dns');
+  assert.match(logs1.at(-1), /DNS answers pypi\.org with fake-ip addresses/);
+  // Same setup with allow_fake_ip_dns=false -> still recognised as fake-ip (logs advice).
+  const logs2 = [];
+  const ok2 = await checkFakeIpDns(
+    { allow_domains: ['registry.npmjs.org', 'pypi.org'], allow_fake_ip_dns: false },
+    (m) => logs2.push(m),
+    byDomain({ 'registry.npmjs.org': real, 'pypi.org': fake }),
+  );
+  assert.equal(ok2, true);
+  assert.match(logs2.at(-1), /DNS answers pypi\.org with fake-ip addresses.*allow_fake_ip_dns is true/);
+  // All domains return real IPs -> not fake-ip; allow_fake_ip_dns=true fails and names all checked domains.
+  const logs3 = [];
+  const ok3 = await checkFakeIpDns(
+    { allow_domains: ['registry.npmjs.org', 'pypi.org'], allow_fake_ip_dns: true },
+    (m) => logs3.push(m),
+    byDomain({ 'registry.npmjs.org': real, 'pypi.org': real }),
+  );
+  assert.equal(ok3, false);
+  assert.match(logs3.at(-1), /FAIL: allow_fake_ip_dns is true.*registry\.npmjs\.org, pypi\.org/);
+  // First domain lookup fails, second returns fake-ip -> still recognised as fake-ip.
+  const ok4 = await checkFakeIpDns(
+    { allow_domains: ['registry.npmjs.org', 'pypi.org'], allow_fake_ip_dns: true },
+    () => {},
+    byDomain({ 'registry.npmjs.org': new Error('ENOTFOUND'), 'pypi.org': fake }),
+  );
+  assert.equal(ok4, true);
+});

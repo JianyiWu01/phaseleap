@@ -175,3 +175,83 @@ test('trackLockWait: remembers the first miss, alerts after alertHours, clears o
   assert.ok(!fs.existsSync(path.join(dir, 'gate.lock.waiting-since')));
   assert.equal(trackLockWait(dir, { acquired: false, now: t0 + 200 * 60e3, alertHours: 2 }).alert, false, 'a new wait starts from zero');
 });
+
+test('acquireLock: future-dated takeover claim (> 10 min ahead) is ignored with a warning and taken over', () => {
+  const dir = tmpDir('lock-future-claim');
+  const f = path.join(dir, 'gate.lock');
+  const now = Date.parse('2026-06-01T12:00:00Z');
+  // Stale-heartbeat lock held by a live pid (heartbeat 5h ago).
+  fs.writeFileSync(f, JSON.stringify({ pid: process.ppid, host: os.hostname(), at: new Date(now - 5 * 3600e3).toISOString(), token: 'hung' }));
+  // Claim dated 5 min in the future (minor clock skew <= 10 min): still respected.
+  fs.writeFileSync(f + '.takeover', JSON.stringify({ token: 'peer-skew', at: new Date(now + 5 * 60e3).toISOString() }));
+  const logs1 = [];
+  assert.equal(acquireLock(dir, { now, pid: 7001, log: (m) => logs1.push(m) }), null, 'minor future skew (<= 10m) still blocks');
+  assert.deepEqual(logs1, []);
+  // Claim dated 20 min in the future (> 10 min): treated as invalid, warning logged, stale lock taken over.
+  fs.writeFileSync(f + '.takeover', JSON.stringify({ token: 'peer-future', at: new Date(now + 20 * 60e3).toISOString() }));
+  const logs2 = [];
+  const rel = acquireLock(dir, { now, pid: 7001, log: (m) => logs2.push(m) });
+  assert.ok(rel, 'stale lock with future-dated (> 10m) claim is taken over');
+  assert.ok(!fs.existsSync(f + '.takeover'), 'claim file cleaned up after takeover');
+  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).pid, 7001);
+  assert.match(logs2.join('\n'), /WARNING: ignoring future-dated takeover claim.*20\.0m ahead/);
+  assert.match(logs2.join('\n'), /lock taken over:/);
+  rel();
+});
+
+test('acquireLock & lockTakeover: future-dated lock heartbeat warns and does not take over (same host and remote)', () => {
+  const now = Date.parse('2026-06-01T12:00:00Z');
+  const opts = { host: 'hostB', pid: 2222, now, staleHours: 4, alive: () => true };
+
+  // Pure lockTakeover: future heartbeats (+5m, +11m, +60m) never trigger takeover on same host or remote host.
+  for (const skewMin of [5, 11, 60]) {
+    assert.equal(lockTakeover({ pid: 1111, host: 'hostB', at: now + skewMin * 60e3 }, opts).takeover, false, `same host +${skewMin}m`);
+    assert.equal(lockTakeover({ pid: 1111, host: 'hostA', at: now + skewMin * 60e3 }, opts).takeover, false, `remote host +${skewMin}m`);
+  }
+  // Live remote peer whose clock is +16m ahead heartbeating every 1-5m must never be taken over.
+  for (const hbAge of [1, 3, 5]) {
+    assert.equal(
+      lockTakeover({ pid: 1111, host: 'hostA', at: now - hbAge * 60e3 + 16 * 60e3 }, opts).takeover,
+      false,
+      `remote +16m clock skew, heartbeat ${hbAge}m old`,
+    );
+  }
+
+  // acquireLock end-to-end: cross-host live peer with +5m, +11m, +60m skew -> never taken over; >10m logs a warning.
+  for (const [skewMin, expectWarn] of [[5, false], [11, true], [60, true]]) {
+    const dir = tmpDir(`lock-future-rem-${skewMin}`);
+    const f = path.join(dir, 'gate.lock');
+    const relA = acquireLock(dir, { now: now + skewMin * 60e3, host: 'hostA', pid: 1111, heartbeatMin: 0 });
+    assert.ok(relA);
+    const logs = [];
+    const relB = acquireLock(dir, { now, host: 'hostB', pid: 2222, heartbeatMin: 0, alive: () => true, log: (m) => logs.push(m) });
+    assert.equal(relB, null, `cross-host +${skewMin}m must not take over`);
+    const lock = JSON.parse(fs.readFileSync(f, 'utf8'));
+    assert.deepEqual([lock.host, lock.pid], ['hostA', 1111], `cross-host +${skewMin}m keeps original holder`);
+    if (expectWarn) {
+      assert.match(logs.join('\n'), new RegExp(`WARNING: lock heartbeat from hostA is in the future.*${skewMin}\\.0m ahead.*not taking over`));
+    } else {
+      assert.deepEqual(logs, []);
+    }
+    relA();
+  }
+
+  // acquireLock end-to-end: same host live pid with +9m, +11m, +60m future heartbeat (e.g. clock stepped back) -> never taken over.
+  for (const [skewMin, expectWarn] of [[9, false], [11, true], [60, true]]) {
+    const dir = tmpDir(`lock-future-same-${skewMin}`);
+    const f = path.join(dir, 'gate.lock');
+    const relA = acquireLock(dir, { now: now + skewMin * 60e3, host: 'hostB', pid: 1111, heartbeatMin: 0 });
+    assert.ok(relA);
+    const logs = [];
+    const relB = acquireLock(dir, { now, host: 'hostB', pid: 2222, heartbeatMin: 0, alive: () => true, log: (m) => logs.push(m) });
+    assert.equal(relB, null, `same-host live pid +${skewMin}m must not take over`);
+    const lock = JSON.parse(fs.readFileSync(f, 'utf8'));
+    assert.deepEqual([lock.host, lock.pid], ['hostB', 1111], `same-host live pid +${skewMin}m keeps original holder`);
+    if (expectWarn) {
+      assert.match(logs.join('\n'), new RegExp(`WARNING: lock heartbeat from hostB is in the future.*${skewMin}\\.0m ahead.*not taking over`));
+    } else {
+      assert.deepEqual(logs, []);
+    }
+    relA();
+  }
+});

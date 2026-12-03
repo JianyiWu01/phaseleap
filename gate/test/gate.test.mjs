@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, triage, markingAllowed, parseMappedPorts, acquireLockWaiting, makeLogger, main, revokeStaleMarks, LOCK_ALERT_EXIT } from '../gate.mjs';
+import { parseArgs, triage, markingAllowed, parseMappedPorts, acquireLockWaiting, makeLogger, main, revokeStaleMarks, marksToReset, LOCK_ALERT_EXIT } from '../gate.mjs';
+import { decide } from '../lib/verdict.mjs';
+import { LocalPlatform } from '../platforms/local.mjs';
 import { StateStore } from '../lib/state.mjs';
 import { aiReview } from '../lib/review.mjs';
 import { makeT } from '../lib/i18n.mjs';
@@ -282,9 +284,91 @@ test('integration: --force re-check of a marked head that now fails clears both 
   await runGate(['--config', f.cfgFile, '--once', '--force']);
   const out = f.outbox();
   assert.deepEqual(out.map((w) => w.path), ['local/demo/pulls/3/comments', 'local/demo/pulls/3/reset', 'local/demo/pulls/3/result'], 'reset before the fail result');
+  assert.match(out[1].what, /reset marks review=true test=true/, 'a fail gives neither mark, so both are cleared');
   assert.match(out[2].what, /PR 3 fail review=false test=false/);
   const rec = f.state().prs['3'];
   assert.deepEqual([rec.decision, rec.marked, rec.markedReview, rec.markedTest], ['fail', false, false, false]);
+});
+
+test('marksToReset: only the marks a verdict does not give are cleared; review mark is left intact unless gate marked it or AI review is required on fail', () => {
+  const t = makeT('en');
+  const ok = { id: 'tests', status: 'pass' };
+  const review = { status: 'ok', verdict: 'PASS', p0: [], p1: [], summary: 'ok' };
+  const prevMarked = { markedReview: true, markedTest: true };
+  // Full pass: nothing to clear (both marks are written).
+  assert.deepEqual(marksToReset(decide({ checks: [ok], review, t }), { record: prevMarked, reviewRequired: true }), { review: false, test: false });
+  // --force re-check of a head that passed with both marks, after the base moved: now the base fails the same way
+  // (unaccepted: 'base_failed') -> pass without "tests passed". The old test mark must go; the review mark stays.
+  const baseFailed = decide({ checks: [{ ...ok, unaccepted: 'base_failed' }], review, t });
+  assert.deepEqual([baseFailed.decision, baseFailed.markReview, baseFailed.markTest], ['pass', true, false]);
+  assert.deepEqual(marksToReset(baseFailed, { record: prevMarked, reviewRequired: true }), { review: false, test: true });
+  // Same with missing tests and with no accepted baseline.
+  assert.deepEqual(marksToReset(decide({ checks: [{ ...ok, missing: ['t1'] }], review, t }), { record: prevMarked, reviewRequired: true }), { review: false, test: true });
+  assert.deepEqual(marksToReset(decide({ checks: [{ ...ok, unaccepted: true }], review, t }), { record: prevMarked, reviewRequired: true }), { review: false, test: true });
+  // AI review off: pass/test_only/human/fail leave a maintainer's review mark alone when gate never marked review.
+  const noAi = decide({ checks: [ok], review: null, reviewRequired: false, t });
+  assert.deepEqual([noAi.decision, noAi.markReview], ['pass', false]);
+  assert.deepEqual(marksToReset(noAi, { record: null, reviewRequired: false }), { review: false, test: false });
+  assert.deepEqual(marksToReset(decide({ checks: [{ ...ok, missing: ['t1'] }], review: null, reviewRequired: false, t }), { record: null, reviewRequired: false }), { review: false, test: true });
+  assert.deepEqual(marksToReset(decide({ checks: [{ id: 'tests', status: 'fail' }], review: null, reviewRequired: false, t }), { record: null, reviewRequired: false }), { review: false, test: true });
+  // test_only and human do NOT wipe a maintainer's pre-existing review mark when gate never marked review (even with AI review on).
+  assert.deepEqual(marksToReset(decide({ checks: [ok], review, humanHits: ['db/x.sql'], t }), { record: null, reviewRequired: true }), { review: false, test: false });
+  assert.deepEqual(marksToReset(decide({ checks: [{ ...ok, unaccepted: 'base_failed' }], review, humanHits: ['db/x.sql'], t }), { record: null, reviewRequired: true }), { review: false, test: true });
+  assert.deepEqual(marksToReset(decide({ checks: [{ id: 'tests', status: 'skip_env' }], review, t }), { record: null, reviewRequired: true }), { review: false, test: true });
+  assert.deepEqual(marksToReset(decide({ checks: [{ id: 'tests', status: 'skip_env' }], review: null, reviewRequired: false, t }), { record: null, reviewRequired: false }), { review: false, test: true });
+  // When gate itself previously marked review (record.markedReview), any verdict that no longer marks review clears it.
+  assert.deepEqual(marksToReset(decide({ checks: [ok], review, humanHits: ['db/x.sql'], t }), { record: prevMarked, reviewRequired: true }), { review: true, test: false });
+  assert.deepEqual(marksToReset(decide({ checks: [{ id: 'tests', status: 'skip_env' }], review, t }), { record: prevMarked, reviewRequired: true }), { review: true, test: true });
+  assert.deepEqual(marksToReset(noAi, { record: prevMarked, reviewRequired: false }), { review: true, test: false });
+  // Definite failure with AI review required clears both marks even without a prior record.
+  assert.deepEqual(marksToReset(decide({ checks: [{ id: 'tests', status: 'fail' }], review, t }), { record: null, reviewRequired: true }), { review: true, test: true });
+  assert.deepEqual(marksToReset(decide({ conflict: true, t }), { record: null, reviewRequired: true }), { review: true, test: true });
+});
+
+test('publish path: a --force pass without "tests passed" on a marked head clears only the test mark (local platform outbox)', async () => {
+  const dir = tmpDir('reset-which');
+  const outboxFile = path.join(dir, 'outbox.jsonl');
+  const p = new LocalPlatform({ pullsFile: path.join(dir, 'pulls.json'), outboxFile });
+  const repoCfg = { key: 'demo', write_enabled: true };
+  const result = { decision: 'pass', markReview: true, markTest: false };
+  const which = marksToReset(result, { record: { markedReview: true, markedTest: true }, reviewRequired: true });
+  await p.resetMarks(repoCfg, 9, which);
+  await p.markResult(repoCfg, { number: 9 }, result);
+  const out = fs.readFileSync(outboxFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(out.map((w) => w.what), ['PR 9 reset marks review=false test=true', 'PR 9 pass review=true test=false']);
+});
+
+test('integration: test_only and human do not wipe a maintainer review mark; --force clears gate own prior review mark', async () => {
+  // 1. test_only on a fresh PR (no prior gate mark): forbidden-paths passes, dummy junit is na, human_review_paths hits src/b.js.
+  //    Result is test_only with markTest=true, markReview=false -> neither review nor test mark should be reset.
+  const f1 = fixture({
+    pulls: [pull(10, 'feat')],
+    repoOver: {
+      forbidden_paths: ['.env'],
+      human_review_paths: ['src/b.js'],
+      checks: [{ id: 'other', when: { changed: ['never/**'] }, steps: [['true']] }],
+    },
+  });
+  await runGate(['--config', f1.cfgFile, '--once']);
+  const out1 = f1.outbox();
+  assert.deepEqual(out1.map((w) => w.path), ['local/demo/pulls/10/comments', 'local/demo/pulls/10/result'], 'no reset sent on fresh test_only: maintainer review mark preserved');
+  assert.match(out1[1].what, /PR 10 test_only review=false test=true/);
+
+  // 2. Same head with --force when gate previously marked review: only review mark is cleared, test mark is kept.
+  const head = git(path.join(f1.root, 'repo'), 'rev-parse', 'feat');
+  fs.writeFileSync(path.join(f1.root, 'state', 'demo.json'), JSON.stringify({ prs: { 10: markedRecord({ head }) }, baselines: {} }));
+  const beforeForce = f1.outbox().length;
+  await runGate(['--config', f1.cfgFile, '--once', '--force']);
+  const outForce = f1.outbox().slice(beforeForce);
+  assert.deepEqual(outForce.map((w) => w.path), ['local/demo/pulls/10/comments', 'local/demo/pulls/10/reset', 'local/demo/pulls/10/result']);
+  assert.match(outForce[1].what, /reset marks review=true test=false/, 'clears gate own prior review mark only');
+
+  // 3. human on a fresh PR (author not on allow-list): clears test mark only, preserves maintainer review mark.
+  const f2 = fixture({ pulls: [pull(11, 'feat', { author: 'mallory' })] });
+  await runGate(['--config', f2.cfgFile, '--once']);
+  const out2 = f2.outbox();
+  assert.deepEqual(out2.map((w) => w.path), ['local/demo/pulls/11/comments', 'local/demo/pulls/11/reset', 'local/demo/pulls/11/result']);
+  assert.match(out2[1].what, /reset marks review=false test=true/, 'fresh human clears test mark only, leaving any maintainer review mark intact');
 });
 
 test('integration: a held lock exits 0 at first, then exits 4 once rounds have waited longer than lock.alert_after_hours', async () => {
@@ -295,7 +379,7 @@ test('integration: a held lock exits 0 at first, then exits 4 once rounds have w
   const first = await runGate(['--config', f.cfgFile, '--once']);
   assert.equal(first.rc, 0);
   assert.match(first.log, /another gate round is running, exiting \(waiting since/);
-  fs.writeFileSync(path.join(state, 'gate.lock.waiting-since'), new Date(Date.now() - 3 * 3600e3).toISOString());
+  fs.writeFileSync(path.join(state, 'gate.lock.waiting-since'), new Date(Date.now() - 5 * 3600e3).toISOString());
   const late = await runGate(['--config', f.cfgFile, '--once']);
   assert.equal(late.rc, LOCK_ALERT_EXIT);
   assert.equal(LOCK_ALERT_EXIT, 4);
@@ -304,4 +388,89 @@ test('integration: a held lock exits 0 at first, then exits 4 once rounds have w
   const ok = await runGate(['--config', f.cfgFile, '--once', '--dry-run']);
   assert.equal(ok.rc, 0);
   assert.ok(!fs.existsSync(path.join(state, 'gate.lock.waiting-since')), 'cleared once a round gets the lock');
+});
+
+test('integration: marked head -> --force silent retry -> test_only / human still clears gate own prior review mark', async () => {
+  // 1. Marked head -> --force hits transient environment error (silent retry) -> environment recovers -> test_only:
+  //    retry record carries markedReview/markedTest/marked so test_only still resets review=true.
+  const f1 = fixture({
+    pulls: [pull(12, 'feat')],
+    repoOver: {
+      forbidden_paths: ['.env'],
+      human_review_paths: ['src/b.js'],
+      checks: [{ id: 'tests', type: 'junit', run: ['node', '--test', '--test-reporter-destination={junit}'] }],
+    },
+  });
+  const head1 = git(path.join(f1.root, 'repo'), 'rev-parse', 'feat');
+  fs.mkdirSync(path.join(f1.root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(f1.root, 'state', 'demo.json'), JSON.stringify({ prs: { 12: markedRecord({ head: head1 }) }, baselines: {} }));
+  await runGate(['--config', f1.cfgFile, '--once', '--force']);
+  assert.deepEqual(f1.outbox(), [], 'silent retry writes nothing');
+  const retry1 = f1.state().prs['12'];
+  assert.deepEqual([retry1.decision, retry1.attempts, retry1.marked, retry1.markedReview, retry1.markedTest], ['retry', 1, true, true, true]);
+  // Next round (retry due, environment recovered so checks become na + forbidden-paths pass -> test_only):
+  const cfg1 = JSON.parse(fs.readFileSync(f1.cfgFile, 'utf8'));
+  cfg1.repos.demo.checks = [{ id: 'other', when: { changed: ['never/**'] }, steps: [['true']] }];
+  fs.writeFileSync(f1.cfgFile, JSON.stringify(cfg1));
+  const st1 = f1.state();
+  st1.prs['12'].nextAt = new Date(0).toISOString();
+  fs.writeFileSync(path.join(f1.root, 'state', 'demo.json'), JSON.stringify(st1));
+  await runGate(['--config', f1.cfgFile, '--once']);
+  const out1 = f1.outbox();
+  assert.deepEqual(out1.map((w) => w.path), ['local/demo/pulls/12/comments', 'local/demo/pulls/12/reset', 'local/demo/pulls/12/result']);
+  assert.match(out1[1].what, /reset marks review=true test=false/, 'gate own prior review mark is cleared after silent retry');
+  assert.match(out1[2].what, /PR 12 test_only review=false test=true/);
+  const final1 = f1.state().prs['12'];
+  assert.deepEqual([final1.decision, final1.marked, final1.markedReview, final1.markedTest], ['test_only', true, false, true]);
+
+  // 2. Marked head -> --force hits transient environment error -> retries exhausted -> human:
+  //    both gate-written marks (review and test) are cleared.
+  const f2 = fixture({
+    pulls: [pull(13, 'feat')],
+    configOver: { retry: { max_attempts: 2, backoff_minutes: [10] } },
+  });
+  const head2 = git(path.join(f2.root, 'repo'), 'rev-parse', 'feat');
+  fs.mkdirSync(path.join(f2.root, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(f2.root, 'state', 'demo.json'), JSON.stringify({ prs: { 13: markedRecord({ head: head2 }) }, baselines: {} }));
+  await runGate(['--config', f2.cfgFile, '--once', '--force']);
+  assert.deepEqual(f2.outbox(), [], 'attempt 1 is silent');
+  const retry2 = f2.state().prs['13'];
+  assert.deepEqual([retry2.decision, retry2.attempts, retry2.marked, retry2.markedReview, retry2.markedTest], ['retry', 1, true, true, true]);
+  const st2 = f2.state();
+  st2.prs['13'].nextAt = new Date(0).toISOString();
+  fs.writeFileSync(path.join(f2.root, 'state', 'demo.json'), JSON.stringify(st2));
+  await runGate(['--config', f2.cfgFile, '--once']);
+  const out2 = f2.outbox();
+  assert.deepEqual(out2.map((w) => w.path), ['local/demo/pulls/13/comments', 'local/demo/pulls/13/reset', 'local/demo/pulls/13/result']);
+  assert.match(out2[1].what, /reset marks review=true test=true/, 'exhausted retries ending in human clear both marks');
+  assert.match(out2[2].what, /PR 13 human review=false test=false/);
+  const final2 = f2.state().prs['13'];
+  assert.deepEqual([final2.decision, final2.marked, final2.markedReview, final2.markedTest], ['human', false, false, false]);
+});
+
+test('integration: accept-baseline and sandbox-selfcheck pass log into lock takeover so future-dated claim warnings are logged', async () => {
+  const seedStaleWithFutureClaim = (stateDir) => {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const lockFile = path.join(stateDir, 'gate.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, host: os.hostname(), at: new Date(Date.now() - 5 * 3600e3).toISOString(), token: 'stale' }));
+    fs.writeFileSync(lockFile + '.takeover', JSON.stringify({ token: 'future-peer', at: new Date(Date.now() + 20 * 60e3).toISOString() }));
+  };
+
+  const f1 = fixture({ pulls: [pull(1, 'feat')] });
+  const state1 = path.join(f1.root, 'state');
+  seedStaleWithFutureClaim(state1);
+  const ab = await runGate(['--config', f1.cfgFile, '--accept-baseline', '--repo', 'demo']);
+  assert.equal(ab.rc, 2, 'exits 2 after sandbox probe fails');
+  assert.match(ab.log, /WARNING: ignoring future-dated takeover claim/);
+  assert.match(ab.log, /lock taken over:/);
+  assert.ok(!fs.existsSync(path.join(state1, 'gate.lock')), 'lock released in finally');
+
+  const f2 = fixture({ pulls: [pull(1, 'feat')] });
+  const state2 = path.join(f2.root, 'state');
+  seedStaleWithFutureClaim(state2);
+  const sc = await runGate(['--config', f2.cfgFile, '--sandbox-selfcheck']);
+  assert.equal(sc.rc, 2, 'exits 2 after sandbox probe fails');
+  assert.match(sc.log, /WARNING: ignoring future-dated takeover claim/);
+  assert.match(sc.log, /lock taken over:/);
+  assert.ok(!fs.existsSync(path.join(state2, 'gate.lock')), 'lock released in finally');
 });

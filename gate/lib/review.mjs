@@ -109,30 +109,101 @@ export function buildReviewArgv(template, vars) {
 //   --no-session-persistence  nothing written to the operator's session history
 export const CLAUDE_REQUIRED_FLAGS = ['--restricted', '--safe-mode', '--strict-mcp-config', '--no-session-persistence'];
 export const CLAUDE_READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob'];
-export const CLAUDE_FORBIDDEN_FLAGS = ['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--allowedTools', '--allowed-tools',
-  '--permission-mode', '--mcp-config', '--settings', '--setting-sources', '--plugin-dir', '--agents', '--continue', '--resume', '--ide'];
+// Allow-list: every other flag (--continue/-c, --resume/-r, --settings, --mcp-config, --plugin-dir, --permission-mode,
+// permission bypasses, remote/session flags, flags added to Claude Code later ...) is refused. The only short flag is -p;
+// combined short flags (-pc) are split and checked flag by flag (so -pc refuses -c, and -pp refuses the duplicate --print).
+// Aliases are normalised to their long form, so "-p --print" counts as a repeated flag. Wrapper arguments before the claude
+// executable / package entry are checked against CLAUDE_WRAPPER_ALLOWED_FLAGS (everything else is refused).
+export const CLAUDE_ALLOWED_FLAGS = [
+  '--print', '--output-format', '--json-schema', '--model', '--tools', '--add-dir', '--append-system-prompt', '--system-prompt',
+  '--max-budget-usd', '--max-turns', ...CLAUDE_REQUIRED_FLAGS,
+];
+export const CLAUDE_SHORT_ALIASES = { '-p': '--print' };
+export const CLAUDE_WRAPPER_ALLOWED_FLAGS = {
+  npx: ['-y', '--yes'],
+  bunx: [],
+  node: ['--no-warnings'],
+};
 const CODE_DIR_PLACEHOLDERS = new Set(['{code_dir}', '{add_dir}']);
+
+function execBase(a) {
+  return String(a).replace(/\\/g, '/').split('/').pop().toLowerCase();
+}
+
+/** Index of the Claude Code executable or package entry within argv[0..3], or -1 if not a Claude Code command. */
+export function claudeTokenIndex(argv) {
+  const limit = Math.min(argv.length, 4);
+  for (let i = 0; i < limit; i++) {
+    const a = argv[i];
+    if (/^claude(\.exe|\.cmd|\.ps1|\.js|\.mjs)?$/.test(execBase(a)) || /@anthropic-ai\/claude-code/i.test(String(a))) return i;
+  }
+  return -1;
+}
 
 /** Does this argv run Claude Code (directly, or through npx/bunx/pnpm dlx/node)? */
 export function isClaudeCommand(argv) {
-  const base = (a) => String(a).replace(/\\/g, '/').split('/').pop().toLowerCase();
-  return argv.slice(0, 4).some((a) => /^claude(\.exe|\.cmd|\.ps1|\.js|\.mjs)?$/.test(base(a)) || /@anthropic-ai\/claude-code/i.test(String(a)));
+  return claudeTokenIndex(argv) >= 0;
 }
 
 /**
- * Problems with a review.command (pure; [] = acceptable). For Claude Code the hardening flags above are mandatory, a list
- * of flags that would re-open tools, settings, MCP or earlier sessions is refused, and --add-dir may only name the gate's
- * {code_dir} placeholder (never a fixed host path). Other CLIs: see "AI review isolation" in gate/README.md.
+ * Problems with a review.command (pure; [] = acceptable). For Claude Code the hardening flags above are mandatory, wrapper
+ * arguments before the claude executable/package entry must match CLAUDE_WRAPPER_ALLOWED_FLAGS (npx: -y/--yes; bunx and
+ * pnpm dlx: none; node: --no-warnings), only the allow-listed flags after the claude entry are accepted (anything else
+ * could re-open tools, settings, MCP or earlier sessions), and --add-dir may only name the gate's {code_dir} placeholder
+ * (never a fixed host path). Other CLIs: see "AI review isolation" in gate/README.md.
  */
 export function reviewCommandProblems(argv) {
   const out = [];
-  if (!isClaudeCommand(argv)) return out;
-  const flags = parseFlagValues(argv);
+  const claudeIdx = claudeTokenIndex(argv);
+  if (claudeIdx < 0) return out;
+  if (claudeIdx > 0) {
+    const wrapper = execBase(argv[0]).replace(/\.(exe|cmd|ps1|bat)$/, '');
+    const pre = argv.slice(1, claudeIdx);
+    if (wrapper === 'pnpm') {
+      if (pre[0] !== 'dlx') {
+        out.push(`Claude Code reviewer wrapper "pnpm" may only be used as "pnpm dlx" with no extra flags (got ${JSON.stringify(pre.join(' '))})`);
+      } else {
+        for (const raw of pre.slice(1)) {
+          out.push(`Claude Code reviewer wrapper "pnpm dlx" must not take arguments before the claude entry (got ${JSON.stringify(String(raw))})`);
+        }
+      }
+    } else if (Object.hasOwn(CLAUDE_WRAPPER_ALLOWED_FLAGS, wrapper)) {
+      const allowed = CLAUDE_WRAPPER_ALLOWED_FLAGS[wrapper];
+      for (const raw of pre) {
+        const a = String(raw);
+        if (!allowed.includes(a)) {
+          const hint = allowed.length ? `allowed: ${allowed.join(', ')}` : 'no wrapper flags allowed';
+          out.push(`Claude Code reviewer wrapper "${wrapper}" must not use ${JSON.stringify(a)} before the claude entry (${hint})`);
+        }
+      }
+    } else {
+      out.push(`Claude Code reviewer wrapper ${JSON.stringify(String(argv[0]))} is not allowed (allowed wrappers: npx, bunx, pnpm dlx, node)`);
+    }
+  }
+  const flags = new Map();
+  for (const [f, occ] of parseFlagValues(argv.slice(claudeIdx))) {
+    if (/^-[^-]./.test(f)) {
+      for (const vals of occ) {
+        for (const ch of f.slice(1)) {
+          const sf = `-${ch}`;
+          const name = CLAUDE_SHORT_ALIASES[sf] || sf;
+          if (!CLAUDE_ALLOWED_FLAGS.includes(name)) {
+            out.push(`Claude Code reviewer must not use ${sf} (in combined short flags ${f}; allowed flags: -p, ${CLAUDE_ALLOWED_FLAGS.join(', ')})`);
+          } else {
+            flags.set(name, [...(flags.get(name) || []), vals]);
+          }
+        }
+      }
+      continue;
+    }
+    const name = CLAUDE_SHORT_ALIASES[f] || f;
+    if (!CLAUDE_ALLOWED_FLAGS.includes(name)) { out.push(`Claude Code reviewer must not use ${f} (allowed flags: -p, ${CLAUDE_ALLOWED_FLAGS.join(', ')})`); continue; }
+    flags.set(name, [...(flags.get(name) || []), ...occ]);
+  }
   // Variadic flags (--tools, --add-dir) accept several values and may be repeated: every flag may appear once, and every
   // value up to the next "-"-prefixed argument counts.
   for (const [f, occ] of flags) if (occ.length > 1) out.push(`Claude Code reviewer flag ${f} appears ${occ.length} times (each flag may appear only once)`);
   for (const f of CLAUDE_REQUIRED_FLAGS) if (!flags.has(f)) out.push(`Claude Code reviewer is missing the hardening flag ${f}`);
-  for (const f of flags.keys()) if (CLAUDE_FORBIDDEN_FLAGS.includes(f)) out.push(`Claude Code reviewer must not use ${f}`);
   const tools = (flags.get('--tools') || []).flat().flatMap((v) => v.split(/[\s,]+/)).filter(Boolean);
   if (!tools.length || !tools.every((x) => CLAUDE_READ_ONLY_TOOLS.includes(x))) out.push(`Claude Code reviewer needs --tools limited to ${CLAUDE_READ_ONLY_TOOLS.join(',')} (got ${JSON.stringify(tools.join(' '))})`);
   const dirs = (flags.get('--add-dir') || []).flat();

@@ -74,8 +74,8 @@ export class LocalPlatform extends PlatformBase {
     return { marked: { review: !!r.markReview, test: !!r.markTest } };
   }
 
-  resetMarks(repoCfg, n) {
+  resetMarks(repoCfg, n, { review = true, test = true } = {}) {
     this.noShadow(`resetting marks on PR ${n}`);
-    return this.record(repoCfg, { method: 'PATCH', path: `local/${repoCfg.key}/pulls/${n}/reset`, what: `PR ${n} reset marks` });
+    return this.record(repoCfg, { method: 'PATCH', path: `local/${repoCfg.key}/pulls/${n}/reset`, what: `PR ${n} reset marks review=${!!review} test=${!!test}` });
   }
 }

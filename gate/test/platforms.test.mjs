@@ -145,6 +145,12 @@ test('Gitee: token in query for GETs and in the form body for writes; positive m
     const resets = api.requests.slice(beforeReset);
     assert.deepEqual(resets.map((r) => [r.method, r.url]), [['PATCH', '/repos/acme/app/pulls/1/assignees'], ['PATCH', '/repos/acme/app/pulls/1/testers']], 'a new head clears the review AND the test mark');
     assert.ok(resets.every((r) => new URLSearchParams(r.body).get('reset_all') === 'true'));
+    const beforeTestOnly = api.requests.length;
+    await g.resetMarks(REPO, 1, { review: false, test: true });
+    assert.deepEqual(api.requests.slice(beforeTestOnly).map((r) => r.url), ['/repos/acme/app/pulls/1/testers'], 'only the test mark is cleared');
+    const beforeReviewOnly = api.requests.length;
+    await g.resetMarks(REPO, 1, { review: true, test: false });
+    assert.deepEqual(api.requests.slice(beforeReviewOnly).map((r) => r.url), ['/repos/acme/app/pulls/1/assignees'], 'only the review mark is cleared');
   } finally { await api.close(); clearSecretsForTest(); }
 });
 

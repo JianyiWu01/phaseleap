@@ -246,7 +246,7 @@ export function normalizeConfig(cfg, baseDir = process.cwd()) {
   }
   cfg.locale = cfg.locale || 'en';
   cfg.retry = { max_attempts: 3, backoff_minutes: [10, 30, 90], ...(cfg.retry || {}) };
-  cfg.lock = { stale_hours: 4, heartbeat_min: 5, alert_after_hours: 2, ...(cfg.lock || {}) };
+  cfg.lock = { stale_hours: 4, heartbeat_min: 5, alert_after_hours: 4, ...(cfg.lock || {}) };
   if (cfg.platform === 'github') {
     cfg.github = { status_context: 'phaseleap-gate', ...(cfg.github || {}) };
     if (cfg.github.private_key_file) cfg.github.private_key_file = abs(cfg.github.private_key_file);
