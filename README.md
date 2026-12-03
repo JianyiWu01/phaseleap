@@ -2,7 +2,7 @@
 
 > Make AI-assisted development a phase change: faster **and** higher quality. Rules, guard hooks and workflows for Claude Code, Codex, Antigravity and Cursor in a shared repo.
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · **Try it in 1 minute**: `node demo/run-demo.mjs` (Act 1 needs only Node + Git; Act 2 needs Docker with a one-time online image build and skips with instructions if Docker is absent — [guide](docs/demo.md)) · [Early real-world results](docs/early-results.md)
 
 A tool-agnostic, cross-platform (Windows / macOS / Linux) kit that makes AI coding agents fast **and** hard to derail in a team repository. It ships:
 
@@ -16,7 +16,7 @@ A tool-agnostic, cross-platform (Windows / macOS / Linux) kit that makes AI codi
 
 Everything is plain Node.js (v18+; the gate needs v20+) with **zero dependencies**.
 
-> Language note: global rules (`rules/GLOBAL_RULES.md`, `rules/LESSONS_STARTER.md`) and the Antigravity plugin entry default to concise English, with full Chinese originals (`*.zh-CN.md`) selectable via `--lang zh-CN` or `"language": "zh-CN"` in `phaseleap.config.json`. Guides, workflows and hook messages are still written in Chinese today; translations are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+> Language note: global rules (`rules/GLOBAL_RULES.md`, `rules/LESSONS_STARTER.md`), the Antigravity plugin entry, and hook messages (`hooks/git-guard.mjs`, `hooks/session-preflight.mjs`) default to English, with Chinese (`zh-CN`) selectable via `--lang zh-CN`, `"language": "zh-CN"` in `phaseleap.config.json`, or `PHASELEAP_LANG=zh-CN` (runtime override for hooks). Guides and workflows are still written in Chinese today; translations are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ---
 
@@ -124,7 +124,7 @@ All tunables live in **`phaseleap.config.json`** at the repo root. The installer
 |---|---|---|
 | `id` | `phaseleap` | Install dir `~/.<id>/`, marker blocks `<!-- <id>:begin -->`, Antigravity plugin name, Cursor `.mdc` name. Uninstall before changing it. |
 | `prefix` | `team-` | Prefix for installed commands / agents / skills. File names, directory names, frontmatter `name:` and cross-references are rewritten at install time. Must be non-empty. |
-| `language` | `en` | Rule language (`en` or `zh-CN`) installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md`. Precedence: `--lang` > config `language` > installed language > `en` (the shipped `phaseleap.config.json` default `en` counts as unset; pass `--lang en` or `--config` to switch an existing `zh-CN` install to English). |
+| `language` | `en` | Rule and hook message language (`en` or `zh-CN`). Rules are installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md`. Install precedence: `--lang` > config `language` > installed language > `en` (the shipped `phaseleap.config.json` default `en` counts as unset; pass `--lang en` or `--config` to switch an existing `zh-CN` install to English). Hooks honour `PHASELEAP_LANG` > installed config `language` > `en`. |
 | `mainBranch` | `main` | Default integration branch for preflight hints and the behind baseline. |
 | `remote` | `origin` | Remote used by the preflight. |
 | `protectedBranches` | `["main", "master"]` | Pushing to these asks. `*` works as a simple glob, e.g. `release/*`. |
@@ -135,7 +135,7 @@ All tunables live in **`phaseleap.config.json`** at the repo root. The installer
 Other options:
 
 - `--config <file>` installs from a different file (e.g. a team fork keeps `phaseleap.config.json` untouched and ships `acme.config.json`).
-- The hooks also honour the `PHASELEAP_CONFIG` environment variable (path to a config file), which takes precedence over the installed copy.
+- The hooks also honour the `PHASELEAP_CONFIG` environment variable (path to a config file), which takes precedence over the installed copy, and `PHASELEAP_LANG` (`en` or `zh-CN`), which overrides the hook message language (`PHASELEAP_LANG` > installed config `language` > default `en`).
 - A broken config never breaks a hook: it logs to stderr and falls back to the defaults (which are the stricter choice).
 - Rules and workflows are Markdown: edit `rules/GLOBAL_RULES.md` (or `rules/GLOBAL_RULES.zh-CN.md`), `rules/LESSONS_STARTER.md` (or `.zh-CN.md`) and `workflows/**` to match your team, then rerun the installer.
 
@@ -192,6 +192,9 @@ phaseleap/
 │   └── antigravity-plugin/         # Antigravity plugin template (AGENTS.md + AGENTS.zh-CN.md)
 ├── workflows/                      # commands/, agents/, skills/ (installed with the prefix)
 ├── guides/                         # worktrees, orchestration, independent review, model tiering
+├── demo/
+│   └── run-demo.mjs                # 1-minute interactive demo (git-guard + gate dry-run)
+├── docs/                           # demo walkthrough and early real-world results (.md / .zh-CN.md)
 ├── gate/                           # phaseleap-gate PR check runner (gate.mjs, lib/, platforms/, docker/, examples/)
 ├── scripts/
 │   ├── install-core.mjs            # install / upgrade / uninstall

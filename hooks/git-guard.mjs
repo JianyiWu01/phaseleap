@@ -24,16 +24,115 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { branchMatcher, loadConfig } from './phaseleap-config.mjs';
+import { branchMatcher, loadConfig, resolveLanguage } from './phaseleap-config.mjs';
 
 const formatArgIdx = process.argv.indexOf('--format');
 const forcedFormat = formatArgIdx >= 0 ? (process.argv[formatArgIdx + 1] || '').toLowerCase() : '';
 
 const CONFIG = loadConfig();
+const LANG = resolveLanguage(CONFIG);
 const isProtected = branchMatcher(CONFIG.protectedBranches);
 const PROTECTED_LABEL = CONFIG.protectedBranches.join('/') || '(none)';
 const HOOKS_PATH = CONFIG.hooksPath;
-const HOOKS_LABEL = HOOKS_PATH || '仓库钩子';
+const HOOKS_LABEL = HOOKS_PATH || (LANG === 'zh-CN' ? '仓库钩子' : 'repo hooks');
+
+const MSG = {
+  en: {
+    badJson: 'could not parse PreToolUse input JSON',
+    missingCmdAgy: 'command argument missing from toolCall (CommandLine/commandLine/command)',
+    missingCmdClaude: 'tool_input.command is empty',
+    evalError: (m) => `evaluation error: ${m}`,
+    addShortA: (a) => `git add ${a} (includes -A)`,
+    addShortU: (a) => `git add ${a} (includes -u, equivalent to commit -a)`,
+    commitNoVerify: () => `git commit --no-verify (bypasses ${HOOKS_LABEL})`,
+    commitShortA: (a) => `git commit ${a} (includes -a)`,
+    commitShortN: (a) => `git commit ${a} (includes -n / --no-verify, bypasses ${HOOKS_LABEL})`,
+    pushRiskLong: {
+      '--force': 'force push',
+      '--force-with-lease': 'force push',
+      '--force-if-includes': 'force push',
+      '--delete': 'delete remote branch/ref',
+      '--tags': 'push tags',
+      '--follow-tags': 'push tags',
+      '--mirror': 'mirror push',
+      '--prune': 'prune remote refs',
+      '--all': 'push all branches (including protected branches)',
+      '--branches': 'push all branches (including protected branches)',
+      '--no-verify': '--no-verify bypasses repo hooks',
+    },
+    pushHighRiskLong: (label, name) => `high-risk push (${label}: ${name})`,
+    pushForceShort: (a) => `high-risk push (force: ${a})`,
+    pushDeleteShort: (a) => `high-risk push (delete remote branch: ${a})`,
+    barePushResolveFail: (err) => `cannot resolve target of bare git push (${err}); failing safe to human confirmation`,
+    barePushTarget: (target, branch) => `bare git push targets ${target} (current branch ${branch || '(detached)'})`,
+    barePushProtected: (branch) => `on protected branch ${branch}; bare git push would push directly to it`,
+    barePushDetached: 'detached HEAD; bare git push target is ambiguous',
+    pushForceRefspec: (spec) => `high-risk push (force refspec: ${spec})`,
+    pushDeleteRefspec: (spec) => `high-risk push (delete remote ref: ${spec})`,
+    pushVarRefspec: (spec) => `push refspec contains a variable (${spec}); target cannot be determined statically`,
+    pushTagOrDeploy: (spec) => `high-risk push (push tag / deploy-prefix ref: ${spec})`,
+    pushSpecResolveFail: (spec, err) => `cannot resolve target of git push ${spec} (${err}); failing safe to human confirmation`,
+    pushSpecDetached: (spec) => `git push ${spec} target is ambiguous on detached HEAD`,
+    directPush: (branch, spec) => `direct push to ${branch} (${spec})`,
+    pushLocalTag: (src) => `high-risk push (push tag: ${src})`,
+    notGitRepo: (err) => `not inside a git repository or git unavailable: ${err}`,
+    hooksOverride: (seg) => `[git-guard] git -c core.hooksPath=... bypasses ${HOOKS_LABEL}; human confirmation required. Command: ${seg}`,
+    hooksConfig: (seg) => `[git-guard] Changing core.hooksPath may disable ${HOOKS_LABEL}; human confirmation required. Command: ${seg}`,
+    denyBulkAdd: (hit, seg) => `[git-guard] Multi-window safety: bulk staging is blocked (${hit}). Stage explicit files with git add <file>, and verify git diff --cached --stat / git show --stat HEAD around commits. Command: ${seg}`,
+    denyBulkCommit: (hit, seg) => `[git-guard] Multi-window safety: bulk commit is blocked (${hit}). Run git add <file> first, then git commit (without -a). Command: ${seg}`,
+    askCommit: (hit, seg) => `[git-guard] ${hit}; human confirmation required. Command: ${seg}`,
+    askPush: (hit, seg) => `[git-guard] ${hit}. Team workflow uses short branches + PRs — no direct pushes to protected branches (${PROTECTED_LABEL}), force pushes, remote ref deletions, or tag pushes without explicit confirmation. Command: ${seg}`,
+    failSafeReason: (why) => `[git-guard] ${why}; failing safe to human confirmation.`,
+  },
+  'zh-CN': {
+    badJson: '无法解析 PreToolUse 输入 JSON',
+    missingCmdAgy: 'toolCall 中取不到命令参数（CommandLine/commandLine/command）',
+    missingCmdClaude: 'tool_input.command 为空',
+    evalError: (m) => `判定过程异常：${m}`,
+    addShortA: (a) => `git add ${a}（含 -A）`,
+    addShortU: (a) => `git add ${a}（含 -u，等同 commit -a）`,
+    commitNoVerify: () => `git commit --no-verify（绕过 ${HOOKS_LABEL}）`,
+    commitShortA: (a) => `git commit ${a}（含 -a）`,
+    commitShortN: (a) => `git commit ${a}（含 -n / --no-verify，绕过 ${HOOKS_LABEL}）`,
+    pushRiskLong: {
+      '--force': 'force push',
+      '--force-with-lease': 'force push',
+      '--force-if-includes': 'force push',
+      '--delete': '删远端分支/ref',
+      '--tags': '推 tag',
+      '--follow-tags': '推 tag',
+      '--mirror': 'mirror 推送',
+      '--prune': 'prune 远端 ref',
+      '--all': '推全部分支（含受保护分支）',
+      '--branches': '推全部分支（含受保护分支）',
+      '--no-verify': '--no-verify 绕过仓库钩子',
+    },
+    pushHighRiskLong: (label, name) => `高风险 push（${label}：${name}）`,
+    pushForceShort: (a) => `高风险 push（force：${a}）`,
+    pushDeleteShort: (a) => `高风险 push（删远端分支：${a}）`,
+    barePushResolveFail: (err) => `无法解析裸 git push 的真实目标（${err}），保守转人工确认`,
+    barePushTarget: (target, branch) => `裸 git push 将推到 ${target}（当前分支 ${branch || '(detached)'}）`,
+    barePushProtected: (branch) => `当前位于受保护分支 ${branch}，裸 git push 会直推主干`,
+    barePushDetached: '当前为 detached HEAD，裸 git push 目标不明确',
+    pushForceRefspec: (spec) => `高风险 push（force refspec：${spec}）`,
+    pushDeleteRefspec: (spec) => `高风险 push（删远端 ref：${spec}）`,
+    pushVarRefspec: (spec) => `push refspec 含变量（${spec}），无法静态判断目标`,
+    pushTagOrDeploy: (spec) => `高风险 push（推 tag / 发布前缀 ref：${spec}）`,
+    pushSpecResolveFail: (spec, err) => `无法解析 git push ${spec} 的真实目标（${err}），保守转人工确认`,
+    pushSpecDetached: (spec) => `detached HEAD 下 git push ${spec} 目标不明确`,
+    directPush: (branch, spec) => `直推 ${branch}（${spec}）`,
+    pushLocalTag: (src) => `高风险 push（推 tag：${src}）`,
+    notGitRepo: (err) => `不在 git 仓库或 git 不可用：${err}`,
+    hooksOverride: (seg) => `[git-guard] git -c core.hooksPath=… 会绕过 ${HOOKS_LABEL}，必须人工确认。命令：${seg}`,
+    hooksConfig: (seg) => `[git-guard] 修改 core.hooksPath 可能关掉 ${HOOKS_LABEL}，必须人工确认。命令：${seg}`,
+    denyBulkAdd: (hit, seg) => `[git-guard] 多窗口并发保护：禁止批量暂存（${hit}）。只允许 git add <具体文件>，commit 前后核验 git diff --cached --stat / git show --stat HEAD。命令：${seg}`,
+    denyBulkCommit: (hit, seg) => `[git-guard] 多窗口并发保护：禁止批量提交（${hit}）。先 git add <具体文件> 再 git commit（不带 -a）。命令：${seg}`,
+    askCommit: (hit, seg) => `[git-guard] ${hit}，必须人工确认。命令：${seg}`,
+    askPush: (hit, seg) => `[git-guard] ${hit}。团队约定走短分支 + PR，不直推受保护分支（${PROTECTED_LABEL}）、不 force push、不删远端分支、不推 tag；如确有授权请人工确认。命令：${seg}`,
+    failSafeReason: (why) => `[git-guard] ${why}，保守转为人工确认。`,
+  },
+};
+const T = MSG[LANG] || MSG.en;
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const DEPLOY_REF_RE = CONFIG.deployRefPrefixes.length
   ? new RegExp(`(^|[:/])(${CONFIG.deployRefPrefixes.map(escRe).join('|')})`)
@@ -61,7 +160,7 @@ process.stdin.on('end', () => {
     (forcedFormat !== 'claude' && Boolean(input) && (Boolean(input.toolCall) || input.hookEventName === 'PreToolUse'));
 
   if (!input || typeof input !== 'object') {
-    failSafe(isAntigravity, '无法解析 PreToolUse 输入 JSON');
+    failSafe(isAntigravity, T.badJson);
     return;
   }
 
@@ -70,7 +169,7 @@ process.stdin.on('end', () => {
     : String(input.tool_input?.command ?? '');
 
   if (!cmd.trim()) {
-    failSafe(isAntigravity, isAntigravity ? 'toolCall 中取不到命令参数（CommandLine/commandLine/command）' : 'tool_input.command 为空');
+    failSafe(isAntigravity, isAntigravity ? T.missingCmdAgy : T.missingCmdClaude);
     return;
   }
 
@@ -82,7 +181,7 @@ process.stdin.on('end', () => {
   try {
     verdict = evaluate(cmd, cwd);
   } catch (err) {
-    failSafe(isAntigravity, `判定过程异常：${err?.message || err}`);
+    failSafe(isAntigravity, T.evalError(err?.message || err));
     return;
   }
 
@@ -301,8 +400,8 @@ function checkAdd(args) {
     }
     if (!afterDashDash && a.startsWith('-') && a.length > 1) {
       const { letters } = shortLetters(a, new Set());
-      if (letters.includes('A')) return `git add ${a}（含 -A）`;
-      if (letters.includes('u')) return `git add ${a}（含 -u，等同 commit -a）`;
+      if (letters.includes('A')) return T.addShortA(a);
+      if (letters.includes('u')) return T.addShortU(a);
       continue;
     }
     if (BULK_PATHSPECS.has(a)) return `git add ${afterDashDash ? '-- ' : ''}${a}`;
@@ -324,7 +423,7 @@ function checkCommit(args) {
     if (a.startsWith('--')) {
       const name = a.split('=')[0];
       if (name === '--all') res.deny = res.deny || 'git commit --all';
-      else if (name === '--no-verify') res.ask = res.ask || `git commit --no-verify（绕过 ${HOOKS_LABEL}）`;
+      else if (name === '--no-verify') res.ask = res.ask || T.commitNoVerify();
       else if (COMMIT_LONG_WITH_VALUE.has(name) && !a.includes('=')) i++;
       continue;
     }
@@ -333,8 +432,8 @@ function checkCommit(args) {
       // -S / -u take only an attached optional value, never the next word.
       const last = letters[letters.length - 1];
       if (consumesNext && last !== 'S' && last !== 'u') i++;
-      if (letters.includes('a')) res.deny = res.deny || `git commit ${a}（含 -a）`;
-      if (letters.includes('n')) res.ask = res.ask || `git commit ${a}（含 -n / --no-verify，绕过 ${HOOKS_LABEL}）`;
+      if (letters.includes('a')) res.deny = res.deny || T.commitShortA(a);
+      if (letters.includes('n')) res.ask = res.ask || T.commitShortN(a);
     }
   }
   return res;
@@ -342,19 +441,7 @@ function checkCommit(args) {
 
 const PUSH_VALUE_LETTERS = new Set(['o']);
 const PUSH_LONG_WITH_VALUE = new Set(['--repo', '--receive-pack', '--exec', '--push-option']);
-const PUSH_HIGH_RISK_LONG = new Map([
-  ['--force', 'force push'],
-  ['--force-with-lease', 'force push'],
-  ['--force-if-includes', 'force push'],
-  ['--delete', '删远端分支/ref'],
-  ['--tags', '推 tag'],
-  ['--follow-tags', '推 tag'],
-  ['--mirror', 'mirror 推送'],
-  ['--prune', 'prune 远端 ref'],
-  ['--all', '推全部分支（含受保护分支）'],
-  ['--branches', '推全部分支（含受保护分支）'],
-  ['--no-verify', '--no-verify 绕过仓库钩子'],
-]);
+const PUSH_HIGH_RISK_LONG = new Map(Object.entries(T.pushRiskLong));
 
 function stripHeads(ref) {
   return ref.replace(/^refs\/heads\//, '');
@@ -370,15 +457,15 @@ function checkPush(args, cwd) {
     }
     if (a.startsWith('--')) {
       const name = a.split('=')[0];
-      if (PUSH_HIGH_RISK_LONG.has(name)) return `高风险 push（${PUSH_HIGH_RISK_LONG.get(name)}：${name}）`;
+      if (PUSH_HIGH_RISK_LONG.has(name)) return T.pushHighRiskLong(PUSH_HIGH_RISK_LONG.get(name), name);
       if (PUSH_LONG_WITH_VALUE.has(name) && !a.includes('=')) i++;
       continue;
     }
     if (a.startsWith('-') && a.length > 1) {
       const { letters, consumesNext } = shortLetters(a, PUSH_VALUE_LETTERS);
       if (consumesNext) i++;
-      if (letters.includes('f')) return `高风险 push（force：${a}）`;
-      if (letters.includes('d')) return `高风险 push（删远端分支：${a}）`;
+      if (letters.includes('f')) return T.pushForceShort(a);
+      if (letters.includes('d')) return T.pushDeleteShort(a);
       // push -n 是 --dry-run（不是 --no-verify），无副作用，放行。
       continue;
     }
@@ -394,18 +481,18 @@ function checkPush(args, cwd) {
 
   if (refspecs.length === 0) {
     const h = getHead();
-    if (!h.ok) return `无法解析裸 git push 的真实目标（${h.error}），保守转人工确认`;
-    if (h.push && isProtected(h.push.replace(/^[^/]+\//, ''))) return `裸 git push 将推到 ${h.push}（当前分支 ${h.branch || '(detached)'}）`;
-    if (h.branch && isProtected(h.branch)) return `当前位于受保护分支 ${h.branch}，裸 git push 会直推主干`;
-    if (!h.branch) return '当前为 detached HEAD，裸 git push 目标不明确';
+    if (!h.ok) return T.barePushResolveFail(h.error);
+    if (h.push && isProtected(h.push.replace(/^[^/]+\//, ''))) return T.barePushTarget(h.push, h.branch);
+    if (h.branch && isProtected(h.branch)) return T.barePushProtected(h.branch);
+    if (!h.branch) return T.barePushDetached;
     return null;
   }
 
   for (const spec of refspecs) {
-    if (spec.startsWith('+')) return `高风险 push（force refspec：${spec}）`;
-    if (spec.startsWith(':')) return `高风险 push（删远端 ref：${spec}）`;
-    if (spec.includes('$')) return `push refspec 含变量（${spec}），无法静态判断目标`;
-    if (/(^|\/)tags\//.test(spec) || (DEPLOY_REF_RE && DEPLOY_REF_RE.test(spec))) return `高风险 push（推 tag / 发布前缀 ref：${spec}）`;
+    if (spec.startsWith('+')) return T.pushForceRefspec(spec);
+    if (spec.startsWith(':')) return T.pushDeleteRefspec(spec);
+    if (spec.includes('$')) return T.pushVarRefspec(spec);
+    if (/(^|\/)tags\//.test(spec) || (DEPLOY_REF_RE && DEPLOY_REF_RE.test(spec))) return T.pushTagOrDeploy(spec);
 
     const colon = spec.indexOf(':');
     const src = colon >= 0 ? spec.slice(0, colon) : spec;
@@ -413,15 +500,15 @@ function checkPush(args, cwd) {
 
     if (dst === 'HEAD' || dst === '@') {
       const h = getHead();
-      if (!h.ok) return `无法解析 git push ${spec} 的真实目标（${h.error}），保守转人工确认`;
-      if (!h.branch) return `detached HEAD 下 git push ${spec} 目标不明确`;
+      if (!h.ok) return T.pushSpecResolveFail(spec, h.error);
+      if (!h.branch) return T.pushSpecDetached(spec);
       dst = h.branch;
     }
-    if (isProtected(stripHeads(dst))) return `直推 ${stripHeads(dst)}（${spec}）`;
+    if (isProtected(stripHeads(dst))) return T.directPush(stripHeads(dst), spec);
 
     // Bare tag name (e.g. `git push origin v1.2`): ask when it resolves to a local tag but not a local branch.
     if (colon < 0 && src && src !== 'HEAD' && !src.includes('/') && isLocalTagOnly(cwd, src)) {
-      return `高风险 push（推 tag：${src}）`;
+      return T.pushLocalTag(src);
     }
   }
   return null;
@@ -443,7 +530,7 @@ function runGit(cwd, args) {
 
 function resolveHead(cwd) {
   const inside = runGit(cwd, ['rev-parse', '--is-inside-work-tree']);
-  if (!inside.ok) return { ok: false, error: `不在 git 仓库或 git 不可用：${inside.error}` };
+  if (!inside.ok) return { ok: false, error: T.notGitRepo(inside.error) };
   const sym = runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']);
   const branch = sym.ok ? sym.stdout : '';
   let push = '';
@@ -482,7 +569,7 @@ function evaluate(cmd, cwd, depth = 0) {
     const segText = words.join(' ').slice(0, 160);
     const sub = inv.sub;
     if (inv.hooksPathOverride && !ask) {
-      ask = `[git-guard] git -c core.hooksPath=… 会绕过 ${HOOKS_LABEL}，必须人工确认。命令：${segText}`;
+      ask = T.hooksOverride(segText);
     }
     if (sub === 'config' && !ask) {
       const pos = inv.args.filter((a) => !a.startsWith('-'));
@@ -491,7 +578,7 @@ function evaluate(cmd, cwd, depth = 0) {
       const value = keyIdx >= 0 ? pos[keyIdx + 1] : undefined;
       // Setting it to the configured hooksPath (the documented first-day step) is fine; anything else / unset asks.
       if (keyIdx >= 0 && (isUnset || (value !== undefined && !(HOOKS_PATH_OK_RE && HOOKS_PATH_OK_RE.test(value))))) {
-        ask = `[git-guard] 修改 core.hooksPath 可能关掉 ${HOOKS_LABEL}，必须人工确认。命令：${segText}`;
+        ask = T.hooksConfig(segText);
       }
     }
     if (sub === 'add' || sub === 'stage') {
@@ -499,7 +586,7 @@ function evaluate(cmd, cwd, depth = 0) {
       if (hit) {
         return {
           decision: 'deny',
-          reason: `[git-guard] 多窗口并发保护：禁止批量暂存（${hit}）。只允许 git add <具体文件>，commit 前后核验 git diff --cached --stat / git show --stat HEAD。命令：${segText}`,
+          reason: T.denyBulkAdd(hit, segText),
         };
       }
     } else if (sub === 'commit') {
@@ -507,14 +594,14 @@ function evaluate(cmd, cwd, depth = 0) {
       if (r.deny) {
         return {
           decision: 'deny',
-          reason: `[git-guard] 多窗口并发保护：禁止批量提交（${r.deny}）。先 git add <具体文件> 再 git commit（不带 -a）。命令：${segText}`,
+          reason: T.denyBulkCommit(r.deny, segText),
         };
       }
-      if (r.ask && !ask) ask = `[git-guard] ${r.ask}，必须人工确认。命令：${segText}`;
+      if (r.ask && !ask) ask = T.askCommit(r.ask, segText);
     } else if (sub === 'push') {
       const hit = checkPush(inv.args, inv.cwd);
       if (hit && !ask) {
-        ask = `[git-guard] ${hit}。团队约定走短分支 + PR，不直推受保护分支（${PROTECTED_LABEL}）、不 force push、不删远端分支、不推 tag；如确有授权请人工确认。命令：${segText}`;
+        ask = T.askPush(hit, segText);
       }
     }
   }
@@ -523,7 +610,7 @@ function evaluate(cmd, cwd, depth = 0) {
 
 function failSafe(isAntigravity, why) {
   process.stderr.write(`[git-guard] fail-safe: ${why}\n`);
-  emit(isAntigravity, 'ask', `[git-guard] ${why}，保守转为人工确认。`);
+  emit(isAntigravity, 'ask', T.failSafeReason(why));
 }
 
 function emit(isAntigravity, decision, reason) {

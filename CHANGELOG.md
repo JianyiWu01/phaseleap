@@ -6,10 +6,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Hook messages in `hooks/git-guard.mjs` and `hooks/session-preflight.mjs` now default to English with full Chinese (`zh-CN`) support; language precedence is `PHASELEAP_LANG` (`en`|`zh-CN`) > installed config `language` (with `.manifest.json` fallback) > default `en`.
 - Default rule language for fresh installs is now concise English (`rules/GLOBAL_RULES.md`, 12 core rules, ~49.0% fewer estimated tokens than the `aaabb92` Chinese baseline); the original Chinese files are preserved at `rules/GLOBAL_RULES.zh-CN.md` and `rules/LESSONS_STARTER.zh-CN.md`. Upgrading an existing installation preserves its installed language; legacy pre-i18n installs without a recorded language stay on `zh-CN` with a notice (`keeping zh-CN; pass --lang en to switch`).
 
 ### Added
 
+- `demo/run-demo.mjs` (`--lang en|zh-CN`) and walkthrough docs (`docs/demo.md`, `docs/demo.zh-CN.md`): 1-minute end-to-end demo covering Act 1 (`git-guard` blocking bulk staging/commits and allowing targeted `git add`) and Act 2 (`phaseleap-gate` local `--dry-run --once` baseline-aware PR verdicts with zero platform writes), plus early real-world rollout data (`docs/early-results.md`, `docs/early-results.zh-CN.md`).
 - English `rules/LESSONS_STARTER.md` and Antigravity plugin entry `AGENTS.md` (with Chinese originals preserved at `*.zh-CN.md`).
 - Installer language selection: `--lang en|zh-CN` (`install.ps1 -Lang`, `install.sh --lang`, `scripts/install-core.mjs --lang`) and `"language"` in `phaseleap.config.json` (precedence: CLI `--lang` > config `language` > installed language > default `"en"`). The selected language is always installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md` so client import paths stay unchanged.
 - `scripts/rule-tokens.mjs`: zero-dependency byte and heuristic token footprint report comparing rule languages.

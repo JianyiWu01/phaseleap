@@ -2,7 +2,7 @@
 
 > 让 AI 开发发生质变：更快，也更好。为共享仓库里的 Claude Code、Codex、Antigravity、Cursor 提供工作规则、防护钩子和工作流。
 
-[English](README.md)
+[English](README.md) · **1 分钟亲眼体验**：`node demo/run-demo.mjs --lang zh-CN`（第 1 幕只需 Node + Git；第 2 幕需要 Docker 且首次构建镜像需联网，没有 Docker 时会跳过第 2 幕并提示——[说明](docs/demo.zh-CN.md)） · [早期真实数据](docs/early-results.zh-CN.md)
 
 一套**工具无关、跨平台（Windows / macOS / Linux）**的套件，让 AI 编码代理在团队仓库里既快又不翻车。包含：
 
@@ -16,7 +16,7 @@
 
 全部是纯 Node.js（v18+；gate 需要 v20+）脚本，**零依赖**。
 
-> 语言说明：全局规则（`rules/GLOBAL_RULES.md`、`rules/LESSONS_STARTER.md`）与 Antigravity 插件入口默认提供精简英文版，完整中文原版保留在 `*.zh-CN.md`，安装时可通过 `--lang zh-CN` 或 `phaseleap.config.json` 的 `"language": "zh-CN"` 选用。指南、工作流和钩子提示目前仍为中文；欢迎贡献翻译（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+> 语言说明：全局规则（`rules/GLOBAL_RULES.md`、`rules/LESSONS_STARTER.md`）、Antigravity 插件入口以及钩子消息（`hooks/git-guard.mjs`、`hooks/session-preflight.mjs`）默认均为英文，可通过 `--lang zh-CN`、`phaseleap.config.json` 的 `"language": "zh-CN"` 或环境变量 `PHASELEAP_LANG=zh-CN`（钩子运行时覆盖）切换中文。指南和工作流目前仍为中文；欢迎贡献翻译（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
 ---
 
@@ -124,7 +124,7 @@ bash install.sh --client all --lang zh-CN
 |---|---|---|
 | `id` | `phaseleap` | 安装目录 `~/.<id>/`、标记块 `<!-- <id>:begin -->`、Antigravity 插件名、Cursor `.mdc` 文件名。修改前先卸载。 |
 | `prefix` | `team-` | 安装的命令 / 代理 / 技能前缀。安装时改写文件名、目录名、frontmatter `name:` 与正文互相引用。不可为空。 |
-| `language` | `en` | 规则语言（`en` 或 `zh-CN`），安装成 `rules/GLOBAL_RULES.md` 与 `rules/LESSONS_STARTER.md`。优先级：`--lang` > 配置 `language` > 已安装语言 > `en`（仓库自带 `phaseleap.config.json` 的默认值 `en` 视同未设置；已装中文要切英文请用 `--lang en` 或 `--config`）。 |
+| `language` | `en` | 规则与钩子消息语言（`en` 或 `zh-CN`），规则安装成 `rules/GLOBAL_RULES.md` 与 `rules/LESSONS_STARTER.md`。安装优先级：`--lang` > 配置 `language` > 已安装语言 > `en`（仓库自带 `phaseleap.config.json` 的默认值 `en` 视同未设置；已装中文要切英文请用 `--lang en` 或 `--config`）。钩子语言优先级：`PHASELEAP_LANG` > 已安装配置 `language` > `en`。 |
 | `mainBranch` | `main` | 默认集成分支，用于预检提示与落后基线。 |
 | `remote` | `origin` | 预检使用的远端名。 |
 | `protectedBranches` | `["main", "master"]` | 推送到这些分支需确认；`*` 是简单通配，如 `release/*`。 |
@@ -135,7 +135,7 @@ bash install.sh --client all --lang zh-CN
 其他方式：
 
 - `--config <file>` 用另一份配置安装（如团队 fork 保持 `phaseleap.config.json` 不动，另放 `acme.config.json`）。
-- 钩子也认环境变量 `PHASELEAP_CONFIG`（配置文件路径），优先级高于已安装的副本。
+- 钩子也认环境变量 `PHASELEAP_CONFIG`（配置文件路径，优先级高于已安装的副本）与 `PHASELEAP_LANG`（`en` 或 `zh-CN`，覆盖钩子消息语言，优先级 `PHASELEAP_LANG` > 已安装配置 `language` > 默认 `en`）。
 - 配置写坏不会让钩子崩溃：打印 stderr 警告并回落到默认值（默认值是更严格的选择）。
 - 规则和工作流都是 Markdown：按团队需要改 `rules/GLOBAL_RULES.md`（或 `rules/GLOBAL_RULES.zh-CN.md`）、`rules/LESSONS_STARTER.md`（或 `.zh-CN.md`）与 `workflows/**` 后重跑安装器。
 
@@ -192,6 +192,9 @@ phaseleap/
 │   └── antigravity-plugin/         # Antigravity 插件模板（AGENTS.md + AGENTS.zh-CN.md）
 ├── workflows/                      # commands/、agents/、skills/（按前缀安装）
 ├── guides/                         # worktree 并行 / 主从编排 / 独立评审 / 模型分档
+├── demo/
+│   └── run-demo.mjs                # 1 分钟交互演示（git-guard + 门禁 dry-run）
+├── docs/                           # 上手演示说明与早期真实数据（.md / .zh-CN.md）
 ├── gate/                           # phaseleap-gate PR 检查执行器（gate.mjs、lib/、platforms/、docker/、examples/）
 ├── scripts/
 │   ├── install-core.mjs            # 安装 / 升级 / 卸载

@@ -5,7 +5,9 @@
 //   1) $PHASELEAP_CONFIG (explicit path)
 //   2) <dir of this file>/phaseleap.config.json
 //   3) <parent dir of this file>/phaseleap.config.json   (repo root in a clone; ~/.<id>/ once installed)
-//   4) built-in DEFAULTS
+//   4) built-in DEFAULTS (with .manifest.json language fallback when $PHASELEAP_CONFIG is unset)
+// Hook message language precedence (see resolveLanguage):
+//   $PHASELEAP_LANG ("en" | "zh-CN") > loaded config language > default "en".
 // Keys that are missing fall back to DEFAULTS. Hooks never fail because of a bad config file: they
 // log to stderr and keep the defaults. The installer uses `validateConfig` and refuses to install.
 
@@ -15,14 +17,16 @@ import { fileURLToPath } from 'node:url';
 
 export const CONFIG_FILE = 'phaseleap.config.json';
 export const CONFIG_ENV = 'PHASELEAP_CONFIG';
+export const LANG_ENV = 'PHASELEAP_LANG';
 export const VALID_LANGUAGES = Object.freeze(['en', 'zh-CN']);
+const MANIFEST_FILE = '.manifest.json';
 
 export const DEFAULTS = Object.freeze({
   // Install id: ~/.<id>/ payload dir, <!-- <id>:begin --> marker blocks, Antigravity plugin name, Cursor .mdc name.
   id: 'phaseleap',
   // Name prefix for installed commands / agents / skills (keeps them apart from your own files).
   prefix: 'team-',
-  // Rule language installed as rules/GLOBAL_RULES.md & rules/LESSONS_STARTER.md ("en" or "zh-CN").
+  // Rule and hook message language ("en" or "zh-CN").
   language: 'en',
   // Default integration branch used in preflight messages and as the "behind" baseline.
   mainBranch: 'main',
@@ -78,10 +82,28 @@ export function readConfigFile(file) {
   return parsed;
 }
 
+function readManifestLanguage(here) {
+  for (const file of [path.join(here, MANIFEST_FILE), path.join(here, '..', MANIFEST_FILE)]) {
+    if (!fs.existsSync(file)) continue;
+    try {
+      const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (typeof m?.language === 'string' && VALID_LANGUAGES.includes(m.language)) return m.language;
+    } catch {
+      // ignore unreadable manifest
+    }
+  }
+  return null;
+}
+
 // Lenient loader for hooks: never throws.
 export function loadConfig() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [process.env[CONFIG_ENV], path.join(here, CONFIG_FILE), path.join(here, '..', CONFIG_FILE)].filter(Boolean);
+  const explicitEnv = process.env[CONFIG_ENV];
+  const candidates = [explicitEnv, path.join(here, CONFIG_FILE), path.join(here, '..', CONFIG_FILE)].filter(Boolean);
+  const fallback = () => {
+    const manifestLang = explicitEnv ? null : readManifestLanguage(here);
+    return manifestLang ? { ...DEFAULTS, language: manifestLang } : { ...DEFAULTS };
+  };
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
     try {
@@ -89,15 +111,33 @@ export function loadConfig() {
       const errors = validateConfig(raw);
       if (errors.length) {
         process.stderr.write(`[phaseleap] ignoring invalid config ${file}: ${errors.join('; ')}\n`);
-        return { ...DEFAULTS };
+        return fallback();
       }
-      return { ...DEFAULTS, ...raw };
+      const merged = { ...DEFAULTS, ...raw };
+      if (!explicitEnv && !Object.hasOwn(raw, 'language')) {
+        const manifestLang = readManifestLanguage(here);
+        if (manifestLang) merged.language = manifestLang;
+      }
+      return merged;
     } catch (err) {
       process.stderr.write(`[phaseleap] ignoring unreadable config ${file}: ${err?.message || err}\n`);
-      return { ...DEFAULTS };
+      return fallback();
     }
   }
-  return { ...DEFAULTS };
+  return fallback();
+}
+
+// Resolve hook output language: PHASELEAP_LANG > loaded config language > DEFAULTS.language ("en").
+export function resolveLanguage(cfg) {
+  const envLang = (process.env[LANG_ENV] || '').trim();
+  if (envLang) {
+    if (VALID_LANGUAGES.includes(envLang)) return envLang;
+    process.stderr.write(`[phaseleap] ignoring invalid ${LANG_ENV}="${envLang}" (expected: ${VALID_LANGUAGES.join(', ')})\n`);
+  }
+  if (cfg && typeof cfg.language === 'string' && VALID_LANGUAGES.includes(cfg.language)) {
+    return cfg.language;
+  }
+  return DEFAULTS.language;
 }
 
 // Branch-name matcher for protectedBranches entries (`*` matches any run of characters).

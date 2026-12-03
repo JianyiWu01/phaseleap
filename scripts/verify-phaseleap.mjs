@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CONFIG_ENV, DEFAULTS, validateConfig } from '../hooks/phaseleap-config.mjs';
+import { CONFIG_ENV, DEFAULTS, LANG_ENV, validateConfig } from '../hooks/phaseleap-config.mjs';
 import { BASELINE_AAABB92, countRuleItems, estimateTokens } from './rule-tokens.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -141,6 +141,7 @@ function sandboxEnv(home, extra = {}) {
   const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: gitCfg, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
   delete env.CODEX_HOME;
   delete env[CONFIG_ENV];
+  delete env[LANG_ENV];
   return { ...env, ...extra };
 }
 
@@ -652,11 +653,19 @@ function guard(gitGuard, cmd, cwd, extraEnv) {
     extraEnv,
   });
   assert(ra.status === 0, `AGY git-guard exit ${ra.status}: ${ra.stderr}`);
-  const agy = JSON.parse(ra.stdout).decision;
+  const agyJson = JSON.parse(ra.stdout);
+  const agy = agyJson.decision;
   const rc = run([gitGuard, '--format', 'claude'], { input: JSON.stringify({ cwd, tool_input: { command: cmd } }), extraEnv });
   assert(rc.status === 0, `Claude git-guard exit ${rc.status}`);
-  const claude = rc.stdout.trim() ? JSON.parse(rc.stdout).hookSpecificOutput.permissionDecision : 'allow';
-  return { agy, claude, stderr: ra.stderr + rc.stderr };
+  const claudeJson = rc.stdout.trim() ? JSON.parse(rc.stdout) : null;
+  const claude = claudeJson ? claudeJson.hookSpecificOutput.permissionDecision : 'allow';
+  return {
+    agy,
+    claude,
+    agyReason: agyJson.reason || '',
+    claudeReason: claudeJson ? claudeJson.hookSpecificOutput.permissionDecisionReason || '' : '',
+    stderr: ra.stderr + rc.stderr,
+  };
 }
 
 function makeRepoWithOrigin(name, branch = 'master') {
@@ -812,7 +821,44 @@ function testGitGuard() {
   fs.writeFileSync(badCfg, '{not json');
   const got = guard(gitGuard, 'git push origin master', nonRepo, { [CONFIG_ENV]: badCfg });
   assert(got.agy === 'force_ask' && got.claude === 'ask' && /ignoring unreadable config/.test(got.stderr), `bad hook config must fall back to defaults: ${JSON.stringify(got)}`);
-  console.log(`[PASS] git-guard.mjs custom config (${customCases.length} commands x 2 protocols + invalid-config fallback)`);
+
+  // Hook message language: default English, PHASELEAP_LANG=zh-CN, config language, env > config precedence, invalid env fallback, manifest fallback.
+  const enAdd = guard(gitGuard, 'git add -A', nonRepo);
+  assert(enAdd.agyReason.includes('bulk staging') && enAdd.claudeReason.includes('bulk staging') && !enAdd.claudeReason.includes('批量暂存'), `default git-guard add reason must be English: ${enAdd.claudeReason}`);
+  const enCommit = guard(gitGuard, 'git commit -am "x"', nonRepo);
+  assert(enCommit.agyReason.includes('bulk commit') && enCommit.claudeReason.includes('bulk commit') && !enCommit.claudeReason.includes('批量提交'), `default git-guard commit reason must be English: ${enCommit.claudeReason}`);
+  const enPush = guard(gitGuard, 'git push origin master', nonRepo);
+  assert(enPush.agyReason.includes('direct push to master') && enPush.claudeReason.includes('direct push to master') && !enPush.claudeReason.includes('直推'), `default git-guard push reason must be English: ${enPush.claudeReason}`);
+
+  const zhEnv = { [LANG_ENV]: 'zh-CN' };
+  const zhAdd = guard(gitGuard, 'git add -A', nonRepo, zhEnv);
+  assert(zhAdd.agyReason.includes('批量暂存') && zhAdd.claudeReason.includes('批量暂存'), `PHASELEAP_LANG=zh-CN add reason must be Chinese: ${zhAdd.claudeReason}`);
+  const zhCommit = guard(gitGuard, 'git commit -am "x"', nonRepo, zhEnv);
+  assert(zhCommit.agyReason.includes('批量提交') && zhCommit.claudeReason.includes('批量提交'), `PHASELEAP_LANG=zh-CN commit reason must be Chinese: ${zhCommit.claudeReason}`);
+  const zhPush = guard(gitGuard, 'git push origin master', nonRepo, zhEnv);
+  assert(zhPush.agyReason.includes('直推 master') && zhPush.claudeReason.includes('直推 master'), `PHASELEAP_LANG=zh-CN push reason must be Chinese: ${zhPush.claudeReason}`);
+
+  const zhCfg = path.join(tmpRoot, 'guard-zh.config.json');
+  fs.writeFileSync(zhCfg, JSON.stringify({ language: 'zh-CN' }));
+  const cfgZhAdd = guard(gitGuard, 'git add -A', nonRepo, { [CONFIG_ENV]: zhCfg });
+  assert(cfgZhAdd.claudeReason.includes('批量暂存'), `config language zh-CN must output Chinese hook message: ${cfgZhAdd.claudeReason}`);
+  const envOverridesCfg = guard(gitGuard, 'git add -A', nonRepo, { [CONFIG_ENV]: zhCfg, [LANG_ENV]: 'en' });
+  assert(envOverridesCfg.claudeReason.includes('bulk staging') && !envOverridesCfg.claudeReason.includes('批量暂存'), `PHASELEAP_LANG=en must override config language zh-CN: ${envOverridesCfg.claudeReason}`);
+  const invalidLang = guard(gitGuard, 'git add -A', nonRepo, { [LANG_ENV]: 'fr' });
+  assert(invalidLang.claudeReason.includes('bulk staging') && /ignoring invalid PHASELEAP_LANG/.test(invalidLang.stderr), `invalid PHASELEAP_LANG must warn and fall back to en: ${invalidLang.stderr}`);
+
+  // Installed hook picks up language from installed config, and falls back to .manifest.json when config is absent.
+  const hookHome = path.join(tmpRoot, 'home-hook-lang');
+  fs.mkdirSync(hookHome);
+  const instR = run([path.join(REPO_ROOT, 'scripts', 'install-core.mjs'), '--home', hookHome, '--client', 'claude', '--lang', 'zh-CN'], { home: hookHome });
+  assert(instR.status === 0, `hook-lang install failed: ${instR.stderr}`);
+  const installedGuard = path.join(hookHome, PB_DIR, 'hooks', 'git-guard.mjs');
+  assert(guard(installedGuard, 'git add -A', nonRepo).claudeReason.includes('批量暂存'), 'installed zh-CN hook must default to Chinese');
+  fs.rmSync(path.join(hookHome, PB_DIR, 'phaseleap.config.json'));
+  assert(guard(installedGuard, 'git add -A', nonRepo).claudeReason.includes('批量暂存'), 'installed hook must fall back to .manifest.json language when config is absent');
+  assert(guard(installedGuard, 'git add -A', nonRepo, { [LANG_ENV]: 'en' }).claudeReason.includes('bulk staging'), 'PHASELEAP_LANG=en must override installed manifest language');
+
+  console.log(`[PASS] git-guard.mjs custom config & i18n (${customCases.length} custom x 2 + invalid-config + en/zh-CN/config/manifest precedence)`);
 }
 
 // ---------------------------------------------------------------------------
@@ -827,25 +873,36 @@ function preflight(cwd, format = 'claude', extraEnv) {
 }
 
 function testPreflight() {
+  const zhEnv = { [LANG_ENV]: 'zh-CN' };
+
   // Unborn repo with .githooks but no hooksPath
   const empty = path.join(tmpRoot, 'empty-repo');
   fs.mkdirSync(path.join(empty, '.githooks'), { recursive: true });
   git(empty, 'init', '-b', 'master');
   for (const fmt of ['claude', 'antigravity']) {
-    const m = preflight(empty, fmt);
-    assert(m.includes('empty-repo') && m.includes('空仓'), `[${fmt}] unborn branch not recognised: ${m}`);
-    assert(m.includes('当前位于 master'), `[${fmt}] protected-branch warning missing on unborn repo: ${m}`);
-    assert(m.includes('未启用仓库 .githooks'), `[${fmt}] hooks warning missing: ${m}`);
+    // Existing Chinese assertions (explicit PHASELEAP_LANG=zh-CN)
+    const mZh = preflight(empty, fmt, zhEnv);
+    assert(mZh.includes('empty-repo') && mZh.includes('空仓'), `[${fmt}] unborn branch not recognised: ${mZh}`);
+    assert(mZh.includes('当前位于 master'), `[${fmt}] protected-branch warning missing on unborn repo: ${mZh}`);
+    assert(mZh.includes('未启用仓库 .githooks'), `[${fmt}] hooks warning missing: ${mZh}`);
+    // Default English assertions
+    const mEn = preflight(empty, fmt);
+    assert(mEn.includes('Session preflight (empty-repo):') && mEn.includes('unborn repo'), `[${fmt}] English unborn branch not recognised: ${mEn}`);
+    assert(mEn.includes('currently on protected branch master'), `[${fmt}] English protected-branch warning missing: ${mEn}`);
+    assert(mEn.includes('repo hooks .githooks not enabled'), `[${fmt}] English hooks warning missing: ${mEn}`);
   }
 
   // hooksPath variants resolved relative to repo root
   for (const v of ['./.githooks', '.githooks/', toPosix(path.join(empty, '.githooks'))]) {
     git(empty, 'config', 'core.hooksPath', v);
-    const m = preflight(empty);
-    assert(!m.includes('未启用仓库 .githooks'), `hooksPath=${v} wrongly reported as disabled: ${m}`);
+    const mZh = preflight(empty, 'claude', zhEnv);
+    assert(!mZh.includes('未启用仓库 .githooks'), `hooksPath=${v} wrongly reported as disabled: ${mZh}`);
+    const mEn = preflight(empty);
+    assert(!mEn.includes('repo hooks .githooks not enabled'), `English hooksPath=${v} wrongly reported as disabled: ${mEn}`);
   }
   git(empty, 'config', 'core.hooksPath', 'hooks-elsewhere');
-  assert(preflight(empty).includes('未启用仓库 .githooks'), 'wrong hooksPath not reported');
+  assert(preflight(empty, 'claude', zhEnv).includes('未启用仓库 .githooks'), 'wrong hooksPath not reported');
+  assert(preflight(empty).includes('repo hooks .githooks not enabled'), 'English wrong hooksPath not reported');
 
   // Behind origin/master + FETCH_HEAD freshness
   const { repo, bare } = makeRepoWithOrigin('pf-repo');
@@ -856,22 +913,35 @@ function testPreflight() {
   git(other, 'add', 'b.txt');
   git(other, 'commit', '-m', 'upstream change');
   git(other, 'push', '-q', 'origin', 'master');
-  let m = preflight(repo);
+  let m = preflight(repo, 'claude', zhEnv);
   assert(m.includes('从未 fetch'), `missing never-fetched warning: ${m}`);
+  assert(preflight(repo).includes('never fetched'), 'English missing never-fetched warning');
   git(repo, 'fetch', '-q', 'origin');
-  m = preflight(repo);
+  m = preflight(repo, 'claude', zhEnv);
   assert(/落后 origin\/master 共 1 个提交/.test(m), `behind origin/master not reported: ${m}`);
   assert(!m.includes('超过 24 小时'), `fresh FETCH_HEAD reported stale: ${m}`);
+  let mEn = preflight(repo);
+  assert(/1 commit behind origin\/master/.test(mEn) && !mEn.includes('over 24h ago'), `English behind/fresh FETCH_HEAD mismatch: ${mEn}`);
   const fh = path.join(repo, '.git', 'FETCH_HEAD');
   const old = new Date(Date.now() - 48 * 3600 * 1000);
   fs.utimesSync(fh, old, old);
-  m = preflight(repo, 'antigravity');
+  m = preflight(repo, 'antigravity', zhEnv);
   assert(m.includes('超过 24 小时'), `stale FETCH_HEAD not reported: ${m}`);
+  mEn = preflight(repo, 'antigravity');
+  assert(mEn.includes('over 24h ago'), `English stale FETCH_HEAD not reported: ${mEn}`);
 
   // Detached HEAD
   git(repo, 'checkout', '-q', '--detach');
-  m = preflight(repo);
+  m = preflight(repo, 'claude', zhEnv);
   assert(m.includes('detached HEAD'), `detached HEAD not reported: ${m}`);
+  mEn = preflight(repo);
+  assert(mEn.includes('currently on detached HEAD'), `English detached HEAD not reported: ${mEn}`);
+
+  // Config language zh-CN & PHASELEAP_LANG=en override
+  const pfZhCfg = path.join(tmpRoot, 'pf-zh.config.json');
+  fs.writeFileSync(pfZhCfg, JSON.stringify({ language: 'zh-CN' }));
+  assert(preflight(repo, 'claude', { [CONFIG_ENV]: pfZhCfg }).includes('开工工作区预检'), 'preflight config language zh-CN must output Chinese');
+  assert(preflight(repo, 'claude', { [CONFIG_ENV]: pfZhCfg, [LANG_ENV]: 'en' }).includes('Session preflight'), 'preflight PHASELEAP_LANG=en must override config language zh-CN');
 
   // Non-repo -> empty output (Claude) / {} (AGY)
   const pf = path.join(REPO_ROOT, 'hooks', 'session-preflight.mjs');
@@ -879,24 +949,30 @@ function testPreflight() {
   const rc = run([pf, '--format', 'claude'], { input: JSON.stringify({ cwd: nr }) });
   const ra = run([pf, '--format', 'antigravity'], { input: JSON.stringify({ cwd: nr }) });
   assert(rc.stdout === '' && ra.stdout === '{}', 'non-repo preflight should be silent');
-  console.log('[PASS] session-preflight.mjs (unborn, hooksPath variants, behind origin/master, FETCH_HEAD age, detached, non-repo; dual protocol)');
+  console.log('[PASS] session-preflight.mjs (en + zh-CN; unborn, hooksPath variants, behind origin/master, FETCH_HEAD age, detached, non-repo; dual protocol)');
 
   // Custom config: mainBranch trunk, hooksPath .husky, fetchStaleHours 2
-  const env = { [CONFIG_ENV]: customCfgFile };
+  const envEn = { [CONFIG_ENV]: customCfgFile };
+  const envZh = { [CONFIG_ENV]: customCfgFile, [LANG_ENV]: 'zh-CN' };
   const c = makeRepoWithOrigin('pf-custom', 'trunk');
   fs.mkdirSync(path.join(c.repo, '.husky'));
-  m = preflight(c.repo, 'claude', env);
+  m = preflight(c.repo, 'claude', envZh);
   assert(m.includes('当前位于 trunk') && m.includes('未启用仓库 .husky'), `custom protected branch / hooksPath not reported: ${m}`);
+  mEn = preflight(c.repo, 'claude', envEn);
+  assert(mEn.includes('currently on protected branch trunk') && mEn.includes('repo hooks .husky not enabled'), `English custom protected branch / hooksPath not reported: ${mEn}`);
   git(c.repo, 'config', 'core.hooksPath', '.husky');
   git(c.repo, 'checkout', '-q', '-b', 'feat/y', '--no-track', 'origin/trunk');
   git(c.repo, 'fetch', '-q', 'origin');
   const fh2 = path.join(c.repo, '.git', 'FETCH_HEAD');
   const old2 = new Date(Date.now() - 3 * 3600 * 1000);
   fs.utimesSync(fh2, old2, old2);
-  m = preflight(c.repo, 'antigravity', env);
+  m = preflight(c.repo, 'antigravity', envZh);
   assert(!m.includes('未启用仓库') && !m.includes('当前位于'), `custom config false positive: ${m}`);
   assert(/落后 origin\/trunk 0 个提交/.test(m) && m.includes('超过 2 小时'), `custom mainBranch / fetchStaleHours not used: ${m}`);
-  console.log('[PASS] session-preflight.mjs custom config (mainBranch, hooksPath, fetchStaleHours)');
+  mEn = preflight(c.repo, 'antigravity', envEn);
+  assert(!mEn.includes('not enabled') && !mEn.includes('currently on protected branch'), `English custom config false positive: ${mEn}`);
+  assert(/0 commits behind origin\/trunk/.test(mEn) && mEn.includes('over 2h ago'), `English custom mainBranch / fetchStaleHours not used: ${mEn}`);
+  console.log('[PASS] session-preflight.mjs custom config (en + zh-CN: mainBranch, hooksPath, fetchStaleHours)');
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +989,112 @@ function testGate() {
   console.log(`[PASS] gate/ node --test (${files.length} files; ${summary})`);
 }
 
+// ---------------------------------------------------------------------------
+// 8) Demo (demo/run-demo.mjs) and early-results docs
+// ---------------------------------------------------------------------------
+function probeDockerAndImage(image) {
+  const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  if (info.error || info.status !== 0) return { dockerOk: false, imageOk: false };
+  const img = spawnSync('docker', ['image', 'inspect', '--format', '{{.Id}}', image], {
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  return { dockerOk: true, imageOk: !img.error && img.status === 0 };
+}
+
+function testDemoAndDocs() {
+  const demoScript = path.join(REPO_ROOT, 'demo', 'run-demo.mjs');
+  assert(fs.existsSync(demoScript), 'demo/run-demo.mjs missing');
+
+  // Invalid CLI flag / lang -> exit 2
+  const bad = run([demoScript, '--lang', 'fr'], { cwd: REPO_ROOT });
+  assert(bad.status === 2 && /unknown language/.test(bad.stderr), `demo invalid --lang must exit 2: ${bad.status} ${bad.stderr}`);
+
+  // Missing git on PATH -> clear single-line error and non-zero exit (en & zh-CN)
+  const emptyBin = path.join(tmpRoot, 'empty-bin');
+  fs.mkdirSync(emptyBin, { recursive: true });
+  const noPathEnv = sandboxEnv(tmpRoot);
+  for (const k of Object.keys(noPathEnv)) if (k.toLowerCase() === 'path') delete noPathEnv[k];
+  noPathEnv.PATH = emptyBin;
+  const noGitEn = spawnSync(process.execPath, [demoScript], { cwd: REPO_ROOT, encoding: 'utf8', env: noPathEnv, windowsHide: true });
+  assert(noGitEn.status !== 0 && /Git not found on PATH/i.test(noGitEn.stderr), `demo without git (en) must report missing Git: exit=${noGitEn.status} stderr=${noGitEn.stderr}`);
+  const noGitZh = spawnSync(process.execPath, [demoScript, '--lang', 'zh-CN'], { cwd: REPO_ROOT, encoding: 'utf8', env: noPathEnv, windowsHide: true });
+  assert(noGitZh.status !== 0 && noGitZh.stderr.includes('未找到 Git'), `demo without git (zh-CN) must report missing Git: exit=${noGitZh.status} stderr=${noGitZh.stderr}`);
+
+  const forceDocker = process.env.PHASELEAP_VERIFY_DOCKER === '1';
+  const probe = probeDockerAndImage('phaseleap-gate-base:1');
+  const expectAct2Run = forceDocker || (probe.dockerOk && probe.imageOk);
+
+  // Default English run in an isolated temp dir so cleanup is proven deterministically.
+  const demoTmpEn = path.join(tmpRoot, 'demo-tmp-en');
+  fs.mkdirSync(demoTmpEn, { recursive: true });
+  const ren = run([demoScript], {
+    cwd: REPO_ROOT,
+    extraEnv: { TMPDIR: demoTmpEn, TEMP: demoTmpEn, TMP: demoTmpEn },
+  });
+  assert(ren.status === 0, `demo/run-demo.mjs failed (exit ${ren.status}): ${ren.stderr || ren.stdout}`);
+  assert(ren.stdout.includes('git add -A') && ren.stdout.includes('git commit -am "x"') && ren.stdout.includes('BLOCKED (deny)'), `demo Act 1 block output missing:\n${ren.stdout}`);
+  assert(ren.stdout.includes('git add src/app.js') && ren.stdout.includes('ALLOWED (allow)'), `demo Act 1 allow output missing:\n${ren.stdout}`);
+  assert(
+    ren.stdout.includes('bulk staging is blocked') && ren.stdout.includes('bulk commit is blocked') && !ren.stdout.includes('批量暂存'),
+    `demo Act 1 default English hook messages missing:\n${ren.stdout}`
+  );
+  if (expectAct2Run) {
+    assert(ren.stdout.includes('demo#1=pass') && ren.stdout.includes('demo#2=fail'), `demo Act 2 verdicts missing:\n${ren.stdout}`);
+    assert(/PR #1 \(Add mul\(\)\) -> PASS \(.*new failures 0\)/.test(ren.stdout), `demo Act 2 PR #1 pass line missing:\n${ren.stdout}`);
+    assert(/PR #2 \(Add sub\(\)\) -> FAIL \(.*new failures 1\)/.test(ren.stdout), `demo Act 2 PR #2 fail line missing:\n${ren.stdout}`);
+    assert(ren.stdout.includes('-> "sub" (|test|sub)') && /dry-run,\s*0 platform writes/i.test(ren.stdout), `demo Act 2 failure test id / dry-run note missing:\n${ren.stdout}`);
+  } else {
+    assert(ren.stdout.includes('[SKIP]') && ren.stdout.includes('build-image.mjs'), `demo Act 2 skip guidance missing:\n${ren.stdout}`);
+  }
+  assert(fs.readdirSync(demoTmpEn).length === 0, `demo/run-demo.mjs left temp files behind: ${fs.readdirSync(demoTmpEn).join(', ')}`);
+
+  // Chinese (--lang zh-CN) run in its own isolated temp dir.
+  const demoTmpZh = path.join(tmpRoot, 'demo-tmp-zh');
+  fs.mkdirSync(demoTmpZh, { recursive: true });
+  const rzh = run([demoScript, '--lang', 'zh-CN'], {
+    cwd: REPO_ROOT,
+    extraEnv: { TMPDIR: demoTmpZh, TEMP: demoTmpZh, TMP: demoTmpZh },
+  });
+  assert(rzh.status === 0, `demo/run-demo.mjs --lang zh-CN failed (exit ${rzh.status}): ${rzh.stderr || rzh.stdout}`);
+  assert(rzh.stdout.includes('第 1 幕') && rzh.stdout.includes('拦截（deny）') && rzh.stdout.includes('放行（allow）'), `demo zh-CN Act 1 output missing:\n${rzh.stdout}`);
+  assert(rzh.stdout.includes('禁止批量暂存') && rzh.stdout.includes('禁止批量提交'), `demo zh-CN Act 1 Chinese hook messages missing:\n${rzh.stdout}`);
+  if (expectAct2Run) {
+    assert(rzh.stdout.includes('第 2 幕') && rzh.stdout.includes('demo#1=pass') && rzh.stdout.includes('demo#2=fail') && rzh.stdout.includes('零平台写操作'), `demo zh-CN Act 2 output missing:\n${rzh.stdout}`);
+    assert(/PR #1（Add mul\(\)）-> 通过（pass） \[.*new failures 0\]/.test(rzh.stdout), `demo zh-CN Act 2 PR #1 pass line missing:\n${rzh.stdout}`);
+    assert(/PR #2（Add sub\(\)）-> 不通过（fail） \[.*new failures 1\]/.test(rzh.stdout), `demo zh-CN Act 2 PR #2 fail line missing:\n${rzh.stdout}`);
+    assert(rzh.stdout.includes('-> "sub" (|test|sub)'), `demo zh-CN Act 2 failure test id missing:\n${rzh.stdout}`);
+  } else {
+    assert(rzh.stdout.includes('第 2 幕') && rzh.stdout.includes('[跳过]') && rzh.stdout.includes('build-image.mjs'), `demo zh-CN Act 2 skip guidance missing:\n${rzh.stdout}`);
+  }
+  assert(fs.readdirSync(demoTmpZh).length === 0, `demo/run-demo.mjs --lang zh-CN left temp files behind: ${fs.readdirSync(demoTmpZh).join(', ')}`);
+
+  // Demo docs and early-results docs exist and carry consistent metrics.
+  for (const rel of ['docs/demo.md', 'docs/demo.zh-CN.md', 'docs/early-results.md', 'docs/early-results.zh-CN.md']) {
+    assert(fs.existsSync(path.join(REPO_ROOT, rel)), `${rel} missing`);
+  }
+  for (const rel of ['docs/early-results.md', 'docs/early-results.zh-CN.md']) {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert(/\b47064\b/.test(text), `${rel} must include baseline test count 47064`);
+    assert(/\b47077\b/.test(text), `${rel} must include post-merge test count 47077`);
+    assert(/\b1,?104\b/.test(text), `${rel} must include English rule token estimate 1,104/1104`);
+    assert(/\b2,?165\b/.test(text), `${rel} must include Chinese rule token estimate 2,165/2165`);
+    assert(/\b1,?061\b/.test(text), `${rel} must include token savings 1,061/1061`);
+    assert(/\b32\b/.test(text) && /\b180\b/.test(text) && /(?<![\d.])0\.1(?![\d.])/.test(text), `${rel} missing key early-results figures (32 / 180 / 0.1)`);
+  }
+  const act2Note = expectAct2Run
+    ? 'Act 1 + Act 2'
+    : probe.dockerOk
+      ? 'Act 1 + Act 2 skipped (no sandbox image)'
+      : 'Act 1 + Act 2 skipped (no Docker)';
+  console.log(`[PASS] Demo (en + zh-CN, ${act2Note}, temp cleanup) & docs/early-results metrics`);
+}
+
 try {
   testOpenSourceGuard();
   testLineEndings();
@@ -922,6 +1104,7 @@ try {
   testGitGuard();
   testPreflight();
   testGate();
+  testDemoAndDocs();
   console.log(`\n[ALL PASSED] ${passed} assertions. PhaseLeap is clean and ready to share.`);
 } catch (err) {
   console.error(`\n[FAIL] ${err.message}`);

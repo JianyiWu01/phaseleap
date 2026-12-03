@@ -11,7 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { branchMatcher, loadConfig } from './phaseleap-config.mjs';
+import { branchMatcher, loadConfig, resolveLanguage } from './phaseleap-config.mjs';
 
 const formatArgIdx = process.argv.indexOf('--format');
 const forcedFormat = formatArgIdx >= 0 ? (process.argv[formatArgIdx + 1] || '').toLowerCase() : '';
@@ -19,12 +19,73 @@ const forcedFormat = formatArgIdx >= 0 ? (process.argv[formatArgIdx + 1] || '').
 const BUDGET_MS = 7000;
 const PER_CALL_MAX_MS = 3000;
 const CONFIG = loadConfig();
+const LANG = resolveLanguage(CONFIG);
 const FETCH_STALE_HOURS = CONFIG.fetchStaleHours;
 const REMOTE = CONFIG.remote;
 const MAIN_BRANCH = CONFIG.mainBranch;
 const HOOKS_PATH = CONFIG.hooksPath.replace(/[\\/]+$/, '');
 const isProtected = branchMatcher(CONFIG.protectedBranches);
-const BRANCH_HINT = `改代码前请从最新 ${REMOTE}/${MAIN_BRANCH} 开 feat/* 或 fix/* 短分支`;
+
+const MSG = {
+  en: {
+    branchHint: `create a short feat/* or fix/* branch from the latest ${REMOTE}/${MAIN_BRANCH} before making changes`,
+    header: (repoName) => `Session preflight (${repoName}):`,
+    unbornBranch: (branch) => `${branch} (unborn repo, no commits yet)`,
+    detachedWarn: (sha, hint) => `currently on detached HEAD (${sha}); ${hint}`,
+    protectedWarn: (branch, hint) => `currently on protected branch ${branch}; ${hint} (worktree recommended)`,
+    hooksDisabled: (hp) => `repo hooks ${hp} not enabled: run \`git config core.hooksPath ${hp}\` first`,
+    hooksNotExec: (hp, list) => `${list} in ${hp} lacks execute permission and will not run: chmod +x ${hp}/*`,
+    noBaseRef: () => `no ${REMOTE}/${MAIN_BRANCH}`,
+    behindBase: (baseRef, n) => `${n} ${n === 1 ? 'commit' : 'commits'} behind ${baseRef}`,
+    behindWarn: (baseRef, n) => `HEAD is ${n} ${n === 1 ? 'commit' : 'commits'} behind ${baseRef}; pull the latest ${MAIN_BRANCH} and merge/rebranch before making changes`,
+    baseExistsNoCommits: (baseRef) => `${baseRef} exists (no commits yet)`,
+    lastFetch: (age) => `; last fetch ${age}h ago`,
+    staleFetchWarn: (hours) => `last git fetch was over ${hours}h ago, so the behind count may be stale: run \`git fetch ${REMOTE}\``,
+    neverFetched: '; never fetched',
+    neverFetchedWarn: () => `this repo has never been fetched (no FETCH_HEAD), so the behind count cannot be trusted: run \`git fetch ${REMOTE}\``,
+    noUpstream: 'no upstream',
+    upstreamProtectedWarn: (branch, up) => `branch ${branch} tracks ${up}, so a bare git push may write directly to it: run \`git branch --unset-upstream\` then \`git push -u ${REMOTE} ${branch}\``,
+    statusFailed: 'git status timed out/failed',
+    lineBranch: (branchLabel, abText) => `- Branch: ${branchLabel} -> ${abText}`,
+    lineBase: (baseText) => `- Base: ${baseText}`,
+    lineWorktree: (statusText, wtCount) => `- Worktree: ${statusText}, worktrees=${wtCount}`,
+    lineHooks: (hp) => `- Git hooks: core.hooksPath=${hp || '(unset)'}`,
+    lineDirtyNote: '- Note: uncommitted changes present — run `git status --short` before editing to avoid conflicting edits or accidental commits.',
+    lineSkipped: (list) => `- Time budget exceeded, skipped: ${list}`,
+    lineWarningsHeader: '- Warnings:',
+    warnSep: '; ',
+  },
+  'zh-CN': {
+    branchHint: `改代码前请从最新 ${REMOTE}/${MAIN_BRANCH} 开 feat/* 或 fix/* 短分支`,
+    header: (repoName) => `开工工作区预检（${repoName}）:`,
+    unbornBranch: (branch) => `${branch}（空仓，尚无提交）`,
+    detachedWarn: (sha, hint) => `当前为 detached HEAD（${sha}）；${hint}`,
+    protectedWarn: (branch, hint) => `当前位于 ${branch} 分支；${hint}（推荐用 worktree）`,
+    hooksDisabled: (hp) => `未启用仓库 ${hp}：请先运行 \`git config core.hooksPath ${hp}\``,
+    hooksNotExec: (hp, list) => `${hp} 下 ${list} 没有可执行位，钩子不会运行：chmod +x ${hp}/*`,
+    noBaseRef: () => `无 ${REMOTE}/${MAIN_BRANCH}`,
+    behindBase: (baseRef, n) => `落后 ${baseRef} ${n} 个提交`,
+    behindWarn: (baseRef, n) => `当前 HEAD 落后 ${baseRef} 共 ${n} 个提交；动手前请先拉最新 ${MAIN_BRANCH} 并合入/重开分支`,
+    baseExistsNoCommits: (baseRef) => `${baseRef} 存在（当前尚无提交）`,
+    lastFetch: (age) => `；上次 fetch ${age} 小时前`,
+    staleFetchWarn: (hours) => `上次 git fetch 已超过 ${hours} 小时，上面的落后数可能不准：请先 \`git fetch ${REMOTE}\``,
+    neverFetched: '；从未 fetch',
+    neverFetchedWarn: () => `本仓从未 git fetch（无 FETCH_HEAD），落后数不可信：请先 \`git fetch ${REMOTE}\``,
+    noUpstream: '未绑定 upstream',
+    upstreamProtectedWarn: (branch, up) => `短分支 ${branch} 的 upstream 是 ${up}，裸 git push 可能直写主干：\`git branch --unset-upstream\` 后用 \`git push -u ${REMOTE} ${branch}\``,
+    statusFailed: 'git status 超时/失败，未统计',
+    lineBranch: (branchLabel, abText) => `- 分支：${branchLabel} -> ${abText}`,
+    lineBase: (baseText) => `- 主干：${baseText}`,
+    lineWorktree: (statusText, wtCount) => `- 工作区：${statusText}, worktrees=${wtCount}`,
+    lineHooks: (hp) => `- 提交门禁：core.hooksPath=${hp || '(未配置)'}`,
+    lineDirtyNote: '- 提醒：工作区存在未提交改动，动手前先 `git status --short` 确认归属，避免双触或误提交。',
+    lineSkipped: (list) => `- 时间预算用尽，已跳过：${list}`,
+    lineWarningsHeader: '- 待处理提醒：',
+    warnSep: '；',
+  },
+};
+const T = MSG[LANG] || MSG.en;
+const BRANCH_HINT = T.branchHint;
 const startedAt = Date.now();
 const skipped = [];
 
@@ -68,7 +129,7 @@ function buildReport(cwd) {
   const repoName = path.basename(repoRoot);
 
   const warnings = [];
-  const lines = [`开工工作区预检（${repoName}）:`];
+  const lines = [T.header(repoName)];
 
   // 1) Branch: symbolic-ref works for unborn branches too; fall back to short SHA for detached HEAD.
   const headSha = git(['rev-parse', '--short', '-q', '--verify', 'HEAD'], cwd, 'HEAD');
@@ -78,15 +139,15 @@ function buildReport(cwd) {
   let branchLabel;
   if (sym.ok && sym.stdout) {
     branch = sym.stdout;
-    branchLabel = hasCommits ? branch : `${branch}（空仓，尚无提交）`;
+    branchLabel = hasCommits ? branch : T.unbornBranch(branch);
   } else if (hasCommits) {
     branchLabel = `(detached HEAD @ ${headSha.stdout})`;
-    warnings.push(`当前为 detached HEAD（${headSha.stdout}）；${BRANCH_HINT}`);
+    warnings.push(T.detachedWarn(headSha.stdout, BRANCH_HINT));
   } else {
     branchLabel = '(unknown)';
   }
   if (isProtected(branch)) {
-    warnings.push(`当前位于 ${branch} 分支；${BRANCH_HINT}（推荐用 worktree）`);
+    warnings.push(T.protectedWarn(branch, BRANCH_HINT));
   }
 
   // 2) Repo hooks activation (resolve relative to repo root); skipped when hooksPath is "".
@@ -97,7 +158,7 @@ function buildReport(cwd) {
     const hp = git(['config', '--get', 'core.hooksPath'], cwd, 'core.hooksPath');
     configuredHooksPath = hp.ok ? hp.stdout : '';
     if (!sameDir(configuredHooksPath ? path.resolve(repoRoot, configuredHooksPath) : '', githooksDir)) {
-      warnings.push(`未启用仓库 ${HOOKS_PATH}：请先运行 \`git config core.hooksPath ${HOOKS_PATH}\``);
+      warnings.push(T.hooksDisabled(HOOKS_PATH));
     } else if (process.platform !== 'win32') {
       const notExec = [];
       for (const name of safeReaddir(githooksDir)) {
@@ -110,7 +171,7 @@ function buildReport(cwd) {
         }
       }
       if (notExec.length) {
-        warnings.push(`${HOOKS_PATH} 下 ${notExec.join(', ')} 没有可执行位，钩子不会运行：chmod +x ${HOOKS_PATH}/*`);
+        warnings.push(T.hooksNotExec(HOOKS_PATH, notExec.join(', ')));
       }
     }
   }
@@ -129,16 +190,16 @@ function buildReport(cwd) {
       }
     }
   }
-  let baseText = `无 ${REMOTE}/${MAIN_BRANCH}`;
+  let baseText = T.noBaseRef();
   if (baseRef && hasCommits) {
     const cnt = git(['rev-list', '--count', `HEAD..${baseRef}`], cwd, 'rev-list');
     if (cnt.ok) {
       const behind = Number(cnt.stdout || 0);
-      baseText = `落后 ${baseRef} ${behind} 个提交`;
-      if (behind > 0) warnings.push(`当前 HEAD 落后 ${baseRef} 共 ${behind} 个提交；动手前请先拉最新 ${MAIN_BRANCH} 并合入/重开分支`);
+      baseText = T.behindBase(baseRef, behind);
+      if (behind > 0) warnings.push(T.behindWarn(baseRef, behind));
     }
   } else if (baseRef) {
-    baseText = `${baseRef} 存在（当前尚无提交）`;
+    baseText = T.baseExistsNoCommits(baseRef);
   }
 
   // 3b) FETCH_HEAD freshness (local refs may be days old)
@@ -146,18 +207,18 @@ function buildReport(cwd) {
     const fetchHead = path.join(commonDir, 'FETCH_HEAD');
     try {
       const ageH = (Date.now() - fs.statSync(fetchHead).mtimeMs) / 3600000;
-      baseText += `；上次 fetch ${ageH < 1 ? '<1' : Math.floor(ageH)} 小时前`;
+      baseText += T.lastFetch(ageH < 1 ? '<1' : Math.floor(ageH));
       if (ageH > FETCH_STALE_HOURS) {
-        warnings.push(`上次 git fetch 已超过 ${FETCH_STALE_HOURS} 小时，上面的落后数可能不准：请先 \`git fetch ${REMOTE}\``);
+        warnings.push(T.staleFetchWarn(FETCH_STALE_HOURS));
       }
     } catch {
-      baseText += '；从未 fetch';
-      warnings.push(`本仓从未 git fetch（无 FETCH_HEAD），落后数不可信：请先 \`git fetch ${REMOTE}\``);
+      baseText += T.neverFetched;
+      warnings.push(T.neverFetchedWarn());
     }
   }
 
   // 4) Upstream ahead/behind
-  let abText = '未绑定 upstream';
+  let abText = T.noUpstream;
   if (branch && hasCommits) {
     const up = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], cwd, 'upstream');
     if (up.ok && up.stdout) {
@@ -166,7 +227,7 @@ function buildReport(cwd) {
         const [ahead, behind] = counts.stdout.split(/\s+/).map((n) => Number(n || 0));
         abText = `${up.stdout} (ahead=${ahead}, behind=${behind})`;
         if (isProtected(up.stdout.replace(/^[^/]+\//, '')) && !isProtected(branch)) {
-          warnings.push(`短分支 ${branch} 的 upstream 是 ${up.stdout}，裸 git push 可能直写主干：\`git branch --unset-upstream\` 后用 \`git push -u ${REMOTE} ${branch}\``);
+          warnings.push(T.upstreamProtectedWarn(branch, up.stdout));
         }
       } else abText = up.stdout;
     }
@@ -185,27 +246,27 @@ function buildReport(cwd) {
     }
     statusText = `tracked=${tracked}, untracked=${untracked}`;
   } else {
-    statusText = 'git status 超时/失败，未统计';
+    statusText = T.statusFailed;
   }
 
   // 6) Worktrees
   const wt = git(['worktree', 'list', '--porcelain'], cwd, 'worktree');
   const wtCount = wt.ok ? wt.stdout.split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length : '?';
 
-  lines.push(`- 分支：${branchLabel} -> ${abText}`);
-  lines.push(`- 主干：${baseText}`);
-  lines.push(`- 工作区：${statusText}, worktrees=${wtCount}`);
-  if (hasGithooks) lines.push(`- 提交门禁：core.hooksPath=${configuredHooksPath || '(未配置)'}`);
+  lines.push(T.lineBranch(branchLabel, abText));
+  lines.push(T.lineBase(baseText));
+  lines.push(T.lineWorktree(statusText, wtCount));
+  if (hasGithooks) lines.push(T.lineHooks(configuredHooksPath));
   if (tracked > 0 || untracked > 0) {
-    lines.push('- 提醒：工作区存在未提交改动，动手前先 `git status --short` 确认归属，避免双触或误提交。');
+    lines.push(T.lineDirtyNote);
   }
-  if (skipped.length) lines.push(`- 时间预算用尽，已跳过：${skipped.join(', ')}`);
+  if (skipped.length) lines.push(T.lineSkipped(skipped.join(', ')));
   if (warnings.length > 0) {
-    lines.push('- 待处理提醒：');
+    lines.push(T.lineWarningsHeader);
     for (const w of warnings) lines.push(`  * ${w}`);
   }
 
-  const warningSummary = warnings.length > 0 ? `[preflight] ${warnings.join('；')}` : '';
+  const warningSummary = warnings.length > 0 ? `[preflight] ${warnings.join(T.warnSep)}` : '';
   return { text: lines.join('\n'), warningSummary };
 }
 
