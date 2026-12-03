@@ -15,12 +15,15 @@ import { fileURLToPath } from 'node:url';
 
 export const CONFIG_FILE = 'phaseleap.config.json';
 export const CONFIG_ENV = 'PHASELEAP_CONFIG';
+export const VALID_LANGUAGES = Object.freeze(['en', 'zh-CN']);
 
 export const DEFAULTS = Object.freeze({
   // Install id: ~/.<id>/ payload dir, <!-- <id>:begin --> marker blocks, Antigravity plugin name, Cursor .mdc name.
   id: 'phaseleap',
   // Name prefix for installed commands / agents / skills (keeps them apart from your own files).
   prefix: 'team-',
+  // Rule language installed as rules/GLOBAL_RULES.md & rules/LESSONS_STARTER.md ("en" or "zh-CN").
+  language: 'en',
   // Default integration branch used in preflight messages and as the "behind" baseline.
   mainBranch: 'main',
   // Remote used for the "behind" baseline.
@@ -46,6 +49,9 @@ export function validateConfig(cfg) {
   const c = { ...DEFAULTS, ...cfg };
   if (typeof c.id !== 'string' || !ID_RE.test(c.id)) errors.push('id must match /^[a-z0-9][a-z0-9-]*$/');
   if (typeof c.prefix !== 'string' || !PREFIX_RE.test(c.prefix)) errors.push('prefix must be non-empty and match /^[a-z0-9][a-z0-9_-]*$/');
+  if (typeof c.language !== 'string' || !VALID_LANGUAGES.includes(c.language)) {
+    errors.push(`language must be one of: ${VALID_LANGUAGES.join(', ')}`);
+  }
   if (typeof c.mainBranch !== 'string' || !BRANCH_RE.test(c.mainBranch) || c.mainBranch.includes('*')) errors.push('mainBranch must be a plain branch name');
   if (typeof c.remote !== 'string' || !/^[A-Za-z0-9._-]+$/.test(c.remote)) errors.push('remote must be a plain remote name');
   if (!Array.isArray(c.protectedBranches) || c.protectedBranches.some((b) => typeof b !== 'string' || !BRANCH_RE.test(b))) {

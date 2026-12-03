@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_ENV, DEFAULTS, validateConfig } from '../hooks/phaseleap-config.mjs';
+import { BASELINE_AAABB92, countRuleItems, estimateTokens } from './rule-tokens.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -186,7 +187,7 @@ function testConfig() {
   assert(JSON.stringify(shipped) === JSON.stringify({ ...DEFAULTS }), 'phaseleap.config.json must equal the built-in DEFAULTS');
   assert(validateConfig(shipped).length === 0, 'shipped config must validate');
   assert(validateConfig(CUSTOM).length === 0, `custom test config must validate: ${validateConfig(CUSTOM)}`);
-  const bad = [{ prefix: '' }, { id: 'Bad Id' }, { protectedBranches: 'main' }, { fetchStaleHours: 0 }, { typo: 1 }, { hooksPath: 'a b' }];
+  const bad = [{ prefix: '' }, { id: 'Bad Id' }, { language: 'fr' }, { language: '' }, { protectedBranches: 'main' }, { fetchStaleHours: 0 }, { typo: 1 }, { hooksPath: 'a b' }];
   for (const b of bad) assert(validateConfig(b).length > 0, `config ${JSON.stringify(b)} must be rejected`);
 
   const installer = path.join(REPO_ROOT, 'scripts', 'install-core.mjs');
@@ -262,9 +263,18 @@ function testInstaller() {
   delete s1[`${PB_DIR}/.manifest.json`];
   assert(JSON.stringify(s1) === JSON.stringify(s2), 'second install changed files');
 
-  // Installed config
+  // Installed config & default English rules
   const installedCfg = JSON.parse(fs.readFileSync(path.join(pb, 'phaseleap.config.json'), 'utf8'));
   assert(JSON.stringify(installedCfg) === JSON.stringify({ ...DEFAULTS }), 'installed phaseleap.config.json must equal the resolved config');
+  const installedRuleFiles = fs.readdirSync(path.join(pb, 'rules')).sort();
+  assert(
+    JSON.stringify(installedRuleFiles) === JSON.stringify(['GLOBAL_RULES.md', 'LESSONS_STARTER.md']),
+    `installed rules/ must contain only canonical filenames: ${installedRuleFiles.join(', ')}`
+  );
+  const defaultGlobal = fs.readFileSync(path.join(pb, 'rules', 'GLOBAL_RULES.md'), 'utf8');
+  const defaultLessons = fs.readFileSync(path.join(pb, 'rules', 'LESSONS_STARTER.md'), 'utf8');
+  assert(defaultGlobal.startsWith('# PhaseLeap Global Rules') && !defaultGlobal.includes('AI 高效研发工作法'), 'default install must install English GLOBAL_RULES.md');
+  assert(defaultLessons.startsWith('# Lessons Starter') && !defaultLessons.includes('避坑起步库'), 'default install must install English LESSONS_STARTER.md');
 
   // Claude
   const claudeMd = fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8');
@@ -448,6 +458,189 @@ function testInstaller() {
   const left2 = fs.readdirSync(home2);
   assert(left2.length === 0, `custom uninstall left files or dirs: ${left2.join(', ')}`);
   console.log('[PASS] Custom config: id dir/marker/plugin/.mdc, prefix renames files+dirs+frontmatter+refs, clean uninstall');
+
+  // --- language selection: --lang zh-CN, config language, CLI precedence, invalid language errors
+  const homeLangErr = path.join(tmpRoot, 'home-lang-err');
+  fs.mkdirSync(homeLangErr);
+  r = run([installer, '--home', homeLangErr, '--lang', 'fr'], { home: homeLangErr });
+  assert(r.status === 2 && /unknown language/.test(r.stderr), `invalid --lang must fail with exit 2: ${r.status} ${r.stderr}`);
+  r = run([installer, '--home', homeLangErr, '--lang'], { home: homeLangErr });
+  assert(r.status === 2 && /missing value/.test(r.stderr), `--lang without value must fail with exit 2: ${r.status} ${r.stderr}`);
+  const badLangCfg = path.join(tmpRoot, 'bad-lang.config.json');
+  fs.writeFileSync(badLangCfg, JSON.stringify({ language: 'ja' }));
+  r = run([installer, '--home', homeLangErr, '--config', badLangCfg], { home: homeLangErr });
+  assert(r.status === 2 && /language/.test(r.stderr), `invalid config language must fail with exit 2: ${r.status} ${r.stderr}`);
+  assert(walkFiles(homeLangErr).length === 0, 'invalid language errors must not write files');
+
+  // --lang zh-CN installs Chinese under canonical filenames + idempotent + clean uninstall
+  const homeZh = path.join(tmpRoot, 'home-zh');
+  fs.mkdirSync(homeZh);
+  const pbZh = path.join(homeZh, PB_DIR);
+  const instZh = (args) => run([installer, '--home', homeZh, ...args], { home: homeZh });
+  r = instZh(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0, `--lang zh-CN install failed: ${r.stderr || r.stdout}`);
+  assert(JSON.stringify(fs.readdirSync(path.join(pbZh, 'rules')).sort()) === JSON.stringify(['GLOBAL_RULES.md', 'LESSONS_STARTER.md']), 'zh-CN install must keep canonical rule filenames');
+  assert(fs.readFileSync(path.join(pbZh, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes('AI 高效研发工作法'), '--lang zh-CN must install Chinese GLOBAL_RULES.md');
+  assert(fs.readFileSync(path.join(pbZh, 'rules', 'LESSONS_STARTER.md'), 'utf8').includes('避坑起步库'), '--lang zh-CN must install Chinese LESSONS_STARTER.md');
+  assert(fs.readFileSync(path.join(homeZh, '.claude', 'CLAUDE.md'), 'utf8').includes(`@~/${PB_DIR}/rules/GLOBAL_RULES.md`), 'zh-CN Claude import path must stay unchanged');
+  assert(fs.readFileSync(path.join(homeZh, '.codex', 'AGENTS.md'), 'utf8').includes('开工先勘察'), '--lang zh-CN Codex AGENTS.md must inline Chinese rules');
+  assert(fs.readFileSync(path.join(pbZh, 'cursor', `${DEFAULTS.id}.mdc`), 'utf8').includes('开工先勘察'), '--lang zh-CN Cursor .mdc must inline Chinese rules');
+  assert(fs.readFileSync(path.join(homeZh, '.gemini', 'config', 'plugins', DEFAULTS.id, 'rules', 'AGENTS.md'), 'utf8').includes('Antigravity 插件入口'), '--lang zh-CN AGY entry must be Chinese');
+  assert(JSON.parse(fs.readFileSync(path.join(pbZh, 'phaseleap.config.json'), 'utf8')).language === 'zh-CN', 'installed config must record language zh-CN');
+  r = instZh(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0 && !/\[(UPDATE|CREATE|BACKUP|COPY)\]/.test(r.stdout), `--lang zh-CN reinstall not idempotent:\n${r.stdout}`);
+  r = instZh(['--client', 'all', '--uninstall']);
+  assert(r.status === 0 && fs.readdirSync(homeZh).length === 0, 'zh-CN uninstall must leave clean home');
+
+  // Config language takes effect; CLI --lang overrides config language
+  const zhCfgFile = path.join(tmpRoot, 'zh.config.json');
+  fs.writeFileSync(zhCfgFile, JSON.stringify({ language: 'zh-CN' }));
+  const homeCfgLang = path.join(tmpRoot, 'home-cfg-lang');
+  fs.mkdirSync(homeCfgLang);
+  const pbCfgLang = path.join(homeCfgLang, PB_DIR);
+  r = run([installer, '--home', homeCfgLang, '--client', 'all', '--config', zhCfgFile], { home: homeCfgLang });
+  assert(r.status === 0, `config language zh-CN install failed: ${r.stderr}`);
+  assert(fs.readFileSync(path.join(pbCfgLang, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes('AI 高效研发工作法'), 'config language zh-CN must take effect');
+  assert(fs.readFileSync(path.join(homeCfgLang, '.codex', 'AGENTS.md'), 'utf8').includes('开工先勘察'), 'config language zh-CN must apply to Codex');
+  r = run([installer, '--home', homeCfgLang, '--client', 'all', '--config', zhCfgFile, '--lang', 'en'], { home: homeCfgLang });
+  assert(r.status === 0, `CLI --lang en override failed: ${r.stderr}`);
+  const overriddenGlobal = fs.readFileSync(path.join(pbCfgLang, 'rules', 'GLOBAL_RULES.md'), 'utf8');
+  assert(overriddenGlobal.startsWith('# PhaseLeap Global Rules') && !overriddenGlobal.includes('AI 高效研发工作法'), 'CLI --lang en must override config language zh-CN');
+  assert(JSON.parse(fs.readFileSync(path.join(pbCfgLang, 'phaseleap.config.json'), 'utf8')).language === 'en', 'CLI --lang en must be reflected in installed config');
+  assert(fs.readFileSync(path.join(homeCfgLang, '.gemini', 'config', 'plugins', DEFAULTS.id, 'rules', 'AGENTS.md'), 'utf8').includes('Antigravity Plugin Entry'), 'CLI --lang en must apply to AGY entry');
+
+  // Upgrade language preservation: zh-CN stays zh-CN without --lang, explicit --lang switches with notice,
+  // and switching languages in the same HOME still uninstalls cleanly.
+  const homeKeepLang = path.join(tmpRoot, 'home-keep-lang');
+  fs.mkdirSync(homeKeepLang);
+  const pbKeep = path.join(homeKeepLang, PB_DIR);
+  const instKeep = (args) => run([installer, '--home', homeKeepLang, ...args], { home: homeKeepLang });
+  r = instKeep(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0, `keep-lang initial zh-CN install failed: ${r.stderr}`);
+  r = instKeep(['--client', 'all']);
+  assert(r.status === 0, `keep-lang upgrade without --lang failed: ${r.stderr}`);
+  assert(!/\[(UPDATE|CREATE|BACKUP|COPY)\]/.test(r.stdout), `keep-lang upgrade without --lang must stay idempotent:\n${r.stdout}`);
+  assert(!/Switching rule language/.test(r.stdout), `keep-lang upgrade must not report a language switch:\n${r.stdout}`);
+  assert(JSON.parse(fs.readFileSync(path.join(pbKeep, 'phaseleap.config.json'), 'utf8')).language === 'zh-CN', 'upgrade without --lang must preserve installed language zh-CN');
+  assert(fs.readFileSync(path.join(pbKeep, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes('AI 高效研发工作法'), 'upgrade without --lang must keep Chinese GLOBAL_RULES.md');
+  r = instKeep(['--client', 'all', '--lang', 'en']);
+  assert(r.status === 0, `keep-lang switch to en failed: ${r.stderr}`);
+  assert(/Switching rule language:\s*zh-CN\s*->\s*en/.test(r.stdout), `switching zh-CN -> en must log notice:\n${r.stdout}`);
+  assert(JSON.parse(fs.readFileSync(path.join(pbKeep, 'phaseleap.config.json'), 'utf8')).language === 'en', 'explicit --lang en must update installed config language');
+  assert(fs.readFileSync(path.join(pbKeep, 'rules', 'GLOBAL_RULES.md'), 'utf8').startsWith('# PhaseLeap Global Rules'), 'explicit --lang en must switch GLOBAL_RULES.md to English');
+  r = instKeep(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0, `keep-lang switch back to zh-CN failed: ${r.stderr}`);
+  assert(/Switching rule language:\s*en\s*->\s*zh-CN/.test(r.stdout), `switching en -> zh-CN must log notice:\n${r.stdout}`);
+  assert(fs.readFileSync(path.join(pbKeep, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes('AI 高效研发工作法'), 'switching back to zh-CN must restore Chinese rules');
+  r = instKeep(['--client', 'all', '--uninstall']);
+  assert(r.status === 0, `post-switch uninstall failed: ${r.stderr}`);
+  const leftKeep = allEntries(homeKeepLang);
+  assert(leftKeep.length === 0, `uninstall after language switches must leave empty HOME: ${leftKeep.join(', ')}`);
+
+  // Legacy install (pre-i18n: neither installed config nor manifest has a language field, rules are Chinese) ->
+  // keeps zh-CN with notice on bare upgrade, and explicit --lang en switches to English.
+  const homeLegacy = path.join(tmpRoot, 'home-legacy-lang');
+  fs.mkdirSync(homeLegacy);
+  const pbLegacy = path.join(homeLegacy, PB_DIR);
+  const instLegacy = (args) => run([installer, '--home', homeLegacy, ...args], { home: homeLegacy });
+  r = instLegacy(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0, `legacy setup install failed: ${r.stderr}`);
+  const legacyCfgPath = path.join(pbLegacy, 'phaseleap.config.json');
+  const legacyCfg = JSON.parse(fs.readFileSync(legacyCfgPath, 'utf8'));
+  delete legacyCfg.language;
+  fs.writeFileSync(legacyCfgPath, JSON.stringify(legacyCfg, null, 2) + '\n', 'utf8');
+  const legacyManifestPath = path.join(pbLegacy, '.manifest.json');
+  const legacyManifest = JSON.parse(fs.readFileSync(legacyManifestPath, 'utf8'));
+  delete legacyManifest.language;
+  fs.writeFileSync(legacyManifestPath, JSON.stringify(legacyManifest, null, 2) + '\n', 'utf8');
+  r = instLegacy(['--client', 'all']);
+  assert(r.status === 0, `legacy bare upgrade failed: ${r.stderr}`);
+  assert(r.stdout.includes('keeping zh-CN; pass --lang en to switch'), `legacy upgrade must print keeping zh-CN notice:\n${r.stdout}`);
+  assert(fs.readFileSync(path.join(pbLegacy, 'rules', 'GLOBAL_RULES.md'), 'utf8').includes('AI 高效研发工作法'), 'legacy bare upgrade must keep Chinese GLOBAL_RULES.md');
+  assert(JSON.parse(fs.readFileSync(legacyCfgPath, 'utf8')).language === 'zh-CN', 'legacy upgrade must persist language zh-CN');
+  assert(JSON.parse(fs.readFileSync(legacyManifestPath, 'utf8')).language === 'zh-CN', 'legacy upgrade must persist language zh-CN in manifest');
+  r = instLegacy(['--client', 'all']);
+  assert(r.status === 0 && !/\[(UPDATE|CREATE|BACKUP|COPY)\]/.test(r.stdout), `post-legacy rerun must be idempotent:\n${r.stdout}`);
+  assert(!r.stdout.includes('keeping zh-CN; pass --lang en to switch'), 'legacy notice must not repeat after language is recorded');
+  r = instLegacy(['--client', 'all', '--lang', 'en']);
+  assert(r.status === 0, `legacy explicit --lang en switch failed: ${r.stderr}`);
+  assert(/Switching rule language:\s*zh-CN\s*->\s*en/.test(r.stdout), `legacy switch to en must log notice:\n${r.stdout}`);
+  assert(fs.readFileSync(path.join(pbLegacy, 'rules', 'GLOBAL_RULES.md'), 'utf8').startsWith('# PhaseLeap Global Rules'), 'legacy explicit --lang en must switch rules to English');
+  assert(JSON.parse(fs.readFileSync(legacyCfgPath, 'utf8')).language === 'en', 'legacy switch must record language en');
+  assert(JSON.parse(fs.readFileSync(legacyManifestPath, 'utf8')).language === 'en', 'legacy switch must record language en in manifest');
+  r = instLegacy(['--client', 'all', '--uninstall']);
+  assert(r.status === 0 && allEntries(homeLegacy).length === 0, 'legacy home uninstall must leave empty HOME');
+
+  // Broken/missing/invalid/empty installed config after an en install must stay en (never misclassified as legacy zh-CN),
+  // both when manifest records language (priority 1) and when manifest lacks language (priority 3: rules content inspection).
+  const homeBroken = path.join(tmpRoot, 'home-broken-cfg-lang');
+  fs.mkdirSync(homeBroken);
+  const pbBroken = path.join(homeBroken, PB_DIR);
+  const instBroken = (args) => run([installer, '--home', homeBroken, ...args], { home: homeBroken });
+  r = instBroken(['--client', 'all']);
+  assert(r.status === 0, `broken-cfg initial en install failed: ${r.stderr}`);
+  const brokenCfgPath = path.join(pbBroken, 'phaseleap.config.json');
+  const brokenManifestPath = path.join(pbBroken, '.manifest.json');
+  assert(JSON.parse(fs.readFileSync(brokenManifestPath, 'utf8')).language === 'en', 'en install must record language en in manifest');
+  const breakCases = [
+    ['corrupt JSON', () => fs.writeFileSync(brokenCfgPath, '{ not json', 'utf8')],
+    ['deleted', () => fs.rmSync(brokenCfgPath, { force: true })],
+    ['invalid language ja', () => fs.writeFileSync(brokenCfgPath, JSON.stringify({ language: 'ja' }), 'utf8')],
+    ['empty file', () => fs.writeFileSync(brokenCfgPath, '', 'utf8')],
+  ];
+  for (const stripManifest of [false, true]) {
+    for (const [label, corrupt] of breakCases) {
+      corrupt();
+      if (stripManifest) {
+        const m = JSON.parse(fs.readFileSync(brokenManifestPath, 'utf8'));
+        delete m.language;
+        fs.writeFileSync(brokenManifestPath, JSON.stringify(m, null, 2) + '\n', 'utf8');
+      }
+      r = instBroken(['--client', 'all']);
+      const tag = `${label} (manifest ${stripManifest ? 'without lang' : 'with lang'})`;
+      assert(r.status === 0, `en rerun with ${tag} failed: ${r.stderr}`);
+      assert(r.stdout.includes('Lang   : en'), `en rerun with ${tag} must keep en:\n${r.stdout}`);
+      assert(!r.stdout.includes('keeping zh-CN') && !r.stdout.includes('Switching rule language'), `en rerun with ${tag} must not print legacy/switch notice:\n${r.stdout}`);
+      const g = fs.readFileSync(path.join(pbBroken, 'rules', 'GLOBAL_RULES.md'), 'utf8');
+      assert(g.startsWith('# PhaseLeap Global Rules') && !g.includes('AI 高效研发工作法'), `en rerun with ${tag} must keep English GLOBAL_RULES.md`);
+      assert(JSON.parse(fs.readFileSync(brokenCfgPath, 'utf8')).language === 'en', `en rerun with ${tag} must restore config language en`);
+      assert(JSON.parse(fs.readFileSync(brokenManifestPath, 'utf8')).language === 'en', `en rerun with ${tag} must record manifest language en`);
+    }
+  }
+  r = instBroken(['--client', 'all', '--uninstall']);
+  assert(r.status === 0 && allEntries(homeBroken).length === 0, 'broken-cfg home uninstall must leave empty HOME');
+
+  // Corrupt manifest falls back to installed config language (priority 2) without printing legacy notice.
+  const homeCorruptManifest = path.join(tmpRoot, 'home-corrupt-manifest');
+  fs.mkdirSync(homeCorruptManifest);
+  const pbCorruptManifest = path.join(homeCorruptManifest, PB_DIR);
+  const instCorruptManifest = (args) => run([installer, '--home', homeCorruptManifest, ...args], { home: homeCorruptManifest });
+  r = instCorruptManifest(['--client', 'all', '--lang', 'zh-CN']);
+  assert(r.status === 0, `corrupt-manifest setup zh-CN failed: ${r.stderr}`);
+  fs.writeFileSync(path.join(pbCorruptManifest, '.manifest.json'), '{ not json', 'utf8');
+  r = instCorruptManifest(['--client', 'all']);
+  assert(r.status === 0 && r.stdout.includes('Lang   : zh-CN'), `corrupt manifest must fall back to installed config zh-CN:\n${r.stdout}`);
+  assert(!r.stdout.includes('keeping zh-CN'), `installed config zh-CN fallback must not print legacy notice:\n${r.stdout}`);
+  assert(JSON.parse(fs.readFileSync(path.join(pbCorruptManifest, '.manifest.json'), 'utf8')).language === 'zh-CN', 'corrupt manifest must be rewritten with language zh-CN');
+
+  console.log('[PASS] Language selection: default en, --lang zh-CN, config/CLI/installed precedence, legacy keep zh-CN, switch + clean uninstall');
+}
+
+// ---------------------------------------------------------------------------
+// 4b) Rule footprint & conciseness budget
+// ---------------------------------------------------------------------------
+function testRuleFootprint() {
+  const enGlobal = fs.readFileSync(path.join(REPO_ROOT, 'rules', 'GLOBAL_RULES.md'), 'utf8');
+  const zhGlobal = fs.readFileSync(path.join(REPO_ROOT, 'rules', 'GLOBAL_RULES.zh-CN.md'), 'utf8');
+  const enTokens = estimateTokens(enGlobal);
+  const zhTokens = estimateTokens(zhGlobal);
+  const enRuleCount = countRuleItems(enGlobal);
+  assert(enTokens < zhTokens, `English GLOBAL_RULES est. tokens (${enTokens}) must be < zh-CN (${zhTokens})`);
+  assert(enTokens < BASELINE_AAABB92.estTokens, `English GLOBAL_RULES est. tokens (${enTokens}) must be < aaabb92 baseline (${BASELINE_AAABB92.estTokens})`);
+  assert(enRuleCount >= 1 && enRuleCount <= 14, `English GLOBAL_RULES must have 1..14 numbered rules, got ${enRuleCount}`);
+  const r = run([path.join(REPO_ROOT, 'scripts', 'rule-tokens.mjs')]);
+  assert(r.status === 0 && r.stdout.includes('rules/GLOBAL_RULES.md') && r.stdout.includes('rules/GLOBAL_RULES.zh-CN.md'), `rule-tokens.mjs failed: ${r.status} ${r.stderr}`);
+  console.log(`[PASS] Rule footprint: en=${enTokens} est. tokens (${enRuleCount} rules) < zh-CN=${zhTokens} & baseline=${BASELINE_AAABB92.estTokens}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +918,7 @@ try {
   testLineEndings();
   testConfig();
   testInstaller();
+  testRuleFootprint();
   testGitGuard();
   testPreflight();
   testGate();

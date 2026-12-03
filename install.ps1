@@ -3,7 +3,8 @@ param(
     [switch]$DryRun,
     [switch]$Uninstall,
     [string]$HomeDir = '',
-    [string]$Config = ''
+    [string]$Config = '',
+    [string]$Lang = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ if ($DryRun) { $nodeArgs += '--dry-run' }
 if ($Uninstall) { $nodeArgs += '--uninstall' }
 if ($HomeDir) { $nodeArgs += @('--home', $HomeDir) }
 if ($Config) { $nodeArgs += @('--config', $Config) }
+if ($Lang) { $nodeArgs += @('--lang', $Lang) }
 
 & node @nodeArgs
 exit $LASTEXITCODE

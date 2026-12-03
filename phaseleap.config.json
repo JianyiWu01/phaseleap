@@ -1,6 +1,7 @@
 {
   "id": "phaseleap",
   "prefix": "team-",
+  "language": "en",
   "mainBranch": "main",
   "remote": "origin",
   "protectedBranches": ["main", "master"],

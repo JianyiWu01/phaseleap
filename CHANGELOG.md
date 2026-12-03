@@ -4,8 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- Default rule language for fresh installs is now concise English (`rules/GLOBAL_RULES.md`, 12 core rules, ~49.0% fewer estimated tokens than the `aaabb92` Chinese baseline); the original Chinese files are preserved at `rules/GLOBAL_RULES.zh-CN.md` and `rules/LESSONS_STARTER.zh-CN.md`. Upgrading an existing installation preserves its installed language; legacy pre-i18n installs without a recorded language stay on `zh-CN` with a notice (`keeping zh-CN; pass --lang en to switch`).
+
 ### Added
 
+- English `rules/LESSONS_STARTER.md` and Antigravity plugin entry `AGENTS.md` (with Chinese originals preserved at `*.zh-CN.md`).
+- Installer language selection: `--lang en|zh-CN` (`install.ps1 -Lang`, `install.sh --lang`, `scripts/install-core.mjs --lang`) and `"language"` in `phaseleap.config.json` (precedence: CLI `--lang` > config `language` > installed language > default `"en"`). The selected language is always installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md` so client import paths stay unchanged.
+- `scripts/rule-tokens.mjs`: zero-dependency byte and heuristic token footprint report comparing rule languages.
 - `gate/` (`phaseleap-gate`): a self-hosted required-check runner for pull requests on GitHub (check runs `<context>/tests` and `<context>/review` published as a GitHub App, with a warned token mode using commit statuses; one comment updated in place, edited only when written by the gate itself) and Gitee (built-in review/test marks, revoked at the start of a round when the head moves; the gate account must be the only reviewer and tester), plus a test-only `local` platform. It polls (no webhooks, no inbound ports), comments and marks; it never merges or deploys. Modes: `--dry-run`, `--shadow`, live.
 - Admission and triage before anything runs: author allow-list, gate paths reverted to the target-branch version, no-run paths, SQL migration risk classification, new environment variable detection, prompt-injection tripwires, forbidden paths.
 - Pluggable two-phase AI review (plan without the diff, then judge the diff) that runs before any PR code; a P0 or an unavailable review means no code runs. The reviewer starts in the gate's scratch directory with the code passed read-only as `{code_dir}`; Claude Code commands without the hardening flags are refused at load.

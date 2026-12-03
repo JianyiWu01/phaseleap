@@ -11,12 +11,12 @@
 - **开工预检**：只读的 SessionStart 钩子，告诉代理当前处境（分支、落后数、仓库钩子、脏文件）——`hooks/session-preflight.mjs`。
 - **四客户端安装器**：Claude Code、Codex、Antigravity、Cursor——`scripts/install-core.mjs`。
 - **带前缀的工作流**（命令、评审代理、PostgreSQL 技能）与**指南**——`workflows/`、`guides/`。
-- **自测**：380+ 断言——`scripts/verify-phaseleap.mjs`。
+- **自测**：440+ 断言——`scripts/verify-phaseleap.mjs`。
 - **`phaseleap-gate`**：自托管的 PR 必过检查执行器（先 AI 评审，再沙箱测试）——`gate/`。
 
 全部是纯 Node.js（v18+；gate 需要 v20+）脚本，**零依赖**。
 
-> 语言说明：规则正文、指南、工作流和钩子提示目前是中文；README 为英文，代码注释中英混合。欢迎贡献翻译（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+> 语言说明：全局规则（`rules/GLOBAL_RULES.md`、`rules/LESSONS_STARTER.md`）与 Antigravity 插件入口默认提供精简英文版，完整中文原版保留在 `*.zh-CN.md`，安装时可通过 `--lang zh-CN` 或 `phaseleap.config.json` 的 `"language": "zh-CN"` 选用。指南、工作流和钩子提示目前仍为中文；欢迎贡献翻译（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
 ---
 
@@ -57,25 +57,28 @@
 
 ```bash
 # 任意系统
-node scripts/install-core.mjs --client all --dry-run   # 预览，不写文件
-node scripts/install-core.mjs --client all             # 安装（或 --client claude,codex）
+node scripts/install-core.mjs --client all --dry-run            # 预览，不写文件
+node scripts/install-core.mjs --client all                      # 安装英文精简规则（默认）
+node scripts/install-core.mjs --client all --lang zh-CN         # 安装中文规则
 ```
 
 ```powershell
 # Windows（兼容默认执行策略 Restricted）
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all -DryRun
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all -Lang zh-CN
 ```
 
 ```bash
 # macOS / Linux（不依赖可执行位）
 bash install.sh --client all --dry-run
 bash install.sh --client all
+bash install.sh --client all --lang zh-CN
 ```
 
-参数：`--client all|claude,antigravity,codex,cursor`、`--dry-run`、`--home <dir>`（装到别的 home，自测用）、`--config <file>`（换配置文件）、`--uninstall`。
+参数：`--client all|claude,antigravity,codex,cursor`、`--lang en|zh-CN`（优先级：命令行 `--lang` > 配置 `language` > 已安装语言 > 默认 `en`；仓库自带 `phaseleap.config.json` 的默认值 `en` 视同未设置，已装中文要切英文请用 `--lang en`；安装后统一落成 `rules/GLOBAL_RULES.md` 与 `rules/LESSONS_STARTER.md`，不改变客户端导入路径）、`--dry-run`、`--home <dir>`（装到别的 home，自测用）、`--config <file>`（换配置文件）、`--uninstall`。
 
-- **升级**：`git pull` 后重跑同一条命令，幂等。受管文件带 `team-` 前缀，标记块 `<!-- phaseleap:begin --> … <!-- phaseleap:end -->` 整段替换，受管钩子按 `.phaseleap/hooks/` 路径识别；你自己的命令、钩子与规则不会被动。
+- **升级**：`git pull` 后重跑同一条命令，幂等。受管文件带 `team-` 前缀，标记块 `<!-- phaseleap:begin --> … <!-- phaseleap:end -->` 整段替换，受管钩子按 `.phaseleap/hooks/` 路径识别；你自己的命令、钩子与规则不会被动。升级默认保持当前已安装的规则语言（更早没有语言记录的老安装会保持 `zh-CN` 并打印提示），需要切换时显式传 `--lang en` 或 `--lang zh-CN`。
 - **备份**：`settings.json`、`skills.json`、`CLAUDE.md`、`AGENTS.md` 有变化前先备份为 `<文件>.bak-<时间戳>`。
 - **卸载**：`node scripts/install-core.mjs --client all --uninstall`（或 `install.ps1 -Uninstall`）。只移除安装器写入的内容，包括它创建且已变空的目录；`~/.phaseleap/local/` 与安装前已存在文件的 `.bak-*` 备份保留。`--client <名称> --uninstall` 只卸载该客户端。请用**安装时同一份配置**卸载。
 - **个人文件**放 `~/.phaseleap/local/`（如 `lessons.local.md`）；该目录下 `rules/ hooks/ workflows/ guides/ cursor/` 由安装器管理，每次升级清空重建。
@@ -121,6 +124,7 @@ bash install.sh --client all
 |---|---|---|
 | `id` | `phaseleap` | 安装目录 `~/.<id>/`、标记块 `<!-- <id>:begin -->`、Antigravity 插件名、Cursor `.mdc` 文件名。修改前先卸载。 |
 | `prefix` | `team-` | 安装的命令 / 代理 / 技能前缀。安装时改写文件名、目录名、frontmatter `name:` 与正文互相引用。不可为空。 |
+| `language` | `en` | 规则语言（`en` 或 `zh-CN`），安装成 `rules/GLOBAL_RULES.md` 与 `rules/LESSONS_STARTER.md`。优先级：`--lang` > 配置 `language` > 已安装语言 > `en`（仓库自带 `phaseleap.config.json` 的默认值 `en` 视同未设置；已装中文要切英文请用 `--lang en` 或 `--config`）。 |
 | `mainBranch` | `main` | 默认集成分支，用于预检提示与落后基线。 |
 | `remote` | `origin` | 预检使用的远端名。 |
 | `protectedBranches` | `["main", "master"]` | 推送到这些分支需确认；`*` 是简单通配，如 `release/*`。 |
@@ -133,7 +137,22 @@ bash install.sh --client all
 - `--config <file>` 用另一份配置安装（如团队 fork 保持 `phaseleap.config.json` 不动，另放 `acme.config.json`）。
 - 钩子也认环境变量 `PHASELEAP_CONFIG`（配置文件路径），优先级高于已安装的副本。
 - 配置写坏不会让钩子崩溃：打印 stderr 警告并回落到默认值（默认值是更严格的选择）。
-- 规则和工作流都是 Markdown：按团队需要改 `rules/GLOBAL_RULES.md`、`rules/LESSONS_STARTER.md` 与 `workflows/**` 后重跑安装器。
+- 规则和工作流都是 Markdown：按团队需要改 `rules/GLOBAL_RULES.md`（或 `rules/GLOBAL_RULES.zh-CN.md`）、`rules/LESSONS_STARTER.md`（或 `.zh-CN.md`）与 `workflows/**` 后重跑安装器。
+
+---
+
+## 规则体积（Rules footprint）
+
+`rules/GLOBAL_RULES.md` 每次会话都会进入上下文，因此精简正文能直接降低固定上下文开销。运行 `node scripts/rule-tokens.mjs` 查看当前体积（启发式估算：CJK 约 1 字符/token，非 CJK 约 4 字符/token，按 LF 归一化）：
+
+| 文件 | 语言 | 字节数 (LF) | 字符数 | 估算 token |
+|---|---|---:|---:|---:|
+| `rules/GLOBAL_RULES.md` | en (默认) | 4429 | 4413 | 1104 |
+| `rules/GLOBAL_RULES.zh-CN.md` | zh-CN | 6913 | 3341 | 2165 |
+| `rules/LESSONS_STARTER.md` | en (默认) | 6444 | 6440 | 1610 |
+| `rules/LESSONS_STARTER.zh-CN.md` | zh-CN | 6173 | 3345 | 1890 |
+
+默认全局规则切换为英文精简版（12 条）后，单次会话固定开销**字节数下降 35.9%**、**估算 token 下降 49.0%**（相对 `zh-CN` / `aaabb92` 基线每次会话约省 1,061 token）。`LESSONS_STARTER.md` 按需查阅，不随每次会话常驻上下文。
 
 ---
 
@@ -148,7 +167,7 @@ node scripts/verify-phaseleap.mjs
 1. **开源守卫**：扫描每个文件与路径的结构性泄露（Windows/macOS/Linux 用户目录路径、IPv4、私钥头、邮箱、令牌形状串），以及（存在时）你本地、被 git 忽略的 `.oss-denylist.local` 里的词。
 2. `install.sh` 与所有 `.mjs` 为 LF 换行。
 3. 配置校验，安装器拒绝坏配置。
-4. 安装器：严格参数、dry-run、两次安装幂等、升级覆盖、清理陈旧文件、备份、`CODEX_HOME`、Cursor `.mdc` 无本机路径、卸载回滚，以及完整的自定义配置往返（`id` + `prefix` 改名）。
+4. 安装器：严格参数、`--lang` 与配置 `language` 优先级、dry-run、两次安装幂等、升级覆盖、清理陈旧文件、备份、`CODEX_HOME`、Cursor `.mdc` 无本机路径、卸载回滚、规则 token 预算，以及完整的自定义配置往返（`id` + `prefix` 改名）。
 5. `git-guard`：约 70 条命令 × 2 种协议、真实仓库 push 目标解析、fail-safe、自定义配置用例。
 6. 预检：空仓、`hooksPath` 变体、落后数、`FETCH_HEAD` 时长、detached HEAD、非仓库目录、自定义配置。
 
@@ -165,17 +184,18 @@ node scripts/verify-phaseleap.mjs
 ```text
 phaseleap/
 ├── phaseleap.config.json            # 全部可调项（见「定制」）
-├── rules/                          # GLOBAL_RULES.md（核心规则）、LESSONS_STARTER.md
+├── rules/                          # GLOBAL_RULES.md（及 .zh-CN.md）、LESSONS_STARTER.md（及 .zh-CN.md）
 ├── hooks/
 │   ├── git-guard.mjs               # PreToolUse Git 安全钩子（Claude Code + Antigravity 双协议）
 │   ├── session-preflight.mjs       # SessionStart 只读预检
 │   ├── phaseleap-config.mjs         # 共享配置加载 / 默认值 / 校验
-│   └── antigravity-plugin/         # Antigravity 插件模板
+│   └── antigravity-plugin/         # Antigravity 插件模板（AGENTS.md + AGENTS.zh-CN.md）
 ├── workflows/                      # commands/、agents/、skills/（按前缀安装）
 ├── guides/                         # worktree 并行 / 主从编排 / 独立评审 / 模型分档
 ├── gate/                           # phaseleap-gate PR 检查执行器（gate.mjs、lib/、platforms/、docker/、examples/）
 ├── scripts/
 │   ├── install-core.mjs            # 安装 / 升级 / 卸载
+│   ├── rule-tokens.mjs             # 规则字节数与估算 token 体积对比
 │   └── verify-phaseleap.mjs         # 自测
 ├── install.ps1 / install.sh        # 启动包装
 └── .oss-denylist                   # 只含注释的模板；真实禁用词放 .oss-denylist.local（git 忽略）

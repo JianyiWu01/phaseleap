@@ -11,12 +11,12 @@ A tool-agnostic, cross-platform (Windows / macOS / Linux) kit that makes AI codi
 - **Session preflight**, a read-only SessionStart hook that tells the agent where it stands (branch, behind count, repo hooks, dirty tree) — `hooks/session-preflight.mjs`.
 - **An installer for four clients**: Claude Code, Codex, Antigravity and Cursor — `scripts/install-core.mjs`.
 - **Prefixed workflows** (commands, a reviewer agent, a PostgreSQL skill) and **guides** — `workflows/`, `guides/`.
-- **A self-test** with 380+ assertions — `scripts/verify-phaseleap.mjs`.
+- **A self-test** with 440+ assertions — `scripts/verify-phaseleap.mjs`.
 - **`phaseleap-gate`**, a self-hosted required-check runner for pull requests (AI review, then sandboxed tests) — `gate/`.
 
 Everything is plain Node.js (v18+; the gate needs v20+) with **zero dependencies**.
 
-> Language note: rule bodies, guides, workflows and hook messages are written in Chinese today; this README is English, and code comments are mixed Chinese and English. Translations are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+> Language note: global rules (`rules/GLOBAL_RULES.md`, `rules/LESSONS_STARTER.md`) and the Antigravity plugin entry default to concise English, with full Chinese originals (`*.zh-CN.md`) selectable via `--lang zh-CN` or `"language": "zh-CN"` in `phaseleap.config.json`. Guides, workflows and hook messages are still written in Chinese today; translations are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ---
 
@@ -57,25 +57,28 @@ Requirements: Git and Node.js v18+. The three launchers are equivalent:
 
 ```bash
 # Any OS
-node scripts/install-core.mjs --client all --dry-run   # preview, writes nothing
-node scripts/install-core.mjs --client all             # install (or e.g. --client claude,codex)
+node scripts/install-core.mjs --client all --dry-run            # preview, writes nothing
+node scripts/install-core.mjs --client all                      # install English rules (default)
+node scripts/install-core.mjs --client all --lang zh-CN         # install Chinese rules
 ```
 
 ```powershell
 # Windows (works with the default Restricted execution policy)
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all -DryRun
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client all -Lang zh-CN
 ```
 
 ```bash
 # macOS / Linux (does not depend on the executable bit)
 bash install.sh --client all --dry-run
 bash install.sh --client all
+bash install.sh --client all --lang zh-CN
 ```
 
-Options: `--client all|claude,antigravity,codex,cursor`, `--dry-run`, `--home <dir>` (install into another home, used by the self-test), `--config <file>` (use another config file), `--uninstall`.
+Options: `--client all|claude,antigravity,codex,cursor`, `--lang en|zh-CN` (precedence: CLI `--lang` > config `language` > installed language > default `en`; the shipped `phaseleap.config.json` default `en` counts as unset—pass `--lang en` to switch an existing `zh-CN` install to English; installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md` so client import paths stay unchanged), `--dry-run`, `--home <dir>` (install into another home, used by the self-test), `--config <file>` (use another config file), `--uninstall`.
 
-- **Upgrade**: `git pull`, then rerun the same command. Rerunning is idempotent; managed files carry the `team-` prefix, marker blocks `<!-- phaseleap:begin --> … <!-- phaseleap:end -->` are replaced as a whole, and managed hooks are recognised by their `.phaseleap/hooks/` path. Your own commands, hooks and rules are never touched.
+- **Upgrade**: `git pull`, then rerun the same command. Rerunning is idempotent; managed files carry the `team-` prefix, marker blocks `<!-- phaseleap:begin --> … <!-- phaseleap:end -->` are replaced as a whole, and managed hooks are recognised by their `.phaseleap/hooks/` path. Your own commands, hooks and rules are never touched. Upgrades preserve your currently installed rule language (pre-i18n installs without a recorded language keep `zh-CN` and print a hint); pass `--lang en` or `--lang zh-CN` to switch.
 - **Backups**: `settings.json`, `skills.json`, `CLAUDE.md` and `AGENTS.md` are copied to `<file>.bak-<timestamp>` before any change.
 - **Uninstall**: `node scripts/install-core.mjs --client all --uninstall` (or `install.ps1 -Uninstall`). Only what the installer wrote is removed, including directories it created that are now empty; `~/.phaseleap/local/` and the `.bak-*` backups of files that existed before installation are kept. `--client <name> --uninstall` removes just that client. Uninstall with the **same config** you installed with.
 - **Personal files** live in `~/.phaseleap/local/` (e.g. `lessons.local.md`). `rules/ hooks/ workflows/ guides/ cursor/` there are owned by the installer and rebuilt on every upgrade.
@@ -121,6 +124,7 @@ All tunables live in **`phaseleap.config.json`** at the repo root. The installer
 |---|---|---|
 | `id` | `phaseleap` | Install dir `~/.<id>/`, marker blocks `<!-- <id>:begin -->`, Antigravity plugin name, Cursor `.mdc` name. Uninstall before changing it. |
 | `prefix` | `team-` | Prefix for installed commands / agents / skills. File names, directory names, frontmatter `name:` and cross-references are rewritten at install time. Must be non-empty. |
+| `language` | `en` | Rule language (`en` or `zh-CN`) installed as `rules/GLOBAL_RULES.md` and `rules/LESSONS_STARTER.md`. Precedence: `--lang` > config `language` > installed language > `en` (the shipped `phaseleap.config.json` default `en` counts as unset; pass `--lang en` or `--config` to switch an existing `zh-CN` install to English). |
 | `mainBranch` | `main` | Default integration branch for preflight hints and the behind baseline. |
 | `remote` | `origin` | Remote used by the preflight. |
 | `protectedBranches` | `["main", "master"]` | Pushing to these asks. `*` works as a simple glob, e.g. `release/*`. |
@@ -133,7 +137,22 @@ Other options:
 - `--config <file>` installs from a different file (e.g. a team fork keeps `phaseleap.config.json` untouched and ships `acme.config.json`).
 - The hooks also honour the `PHASELEAP_CONFIG` environment variable (path to a config file), which takes precedence over the installed copy.
 - A broken config never breaks a hook: it logs to stderr and falls back to the defaults (which are the stricter choice).
-- Rules and workflows are Markdown: edit `rules/GLOBAL_RULES.md`, `rules/LESSONS_STARTER.md` and `workflows/**` to match your team, then rerun the installer.
+- Rules and workflows are Markdown: edit `rules/GLOBAL_RULES.md` (or `rules/GLOBAL_RULES.zh-CN.md`), `rules/LESSONS_STARTER.md` (or `.zh-CN.md`) and `workflows/**` to match your team, then rerun the installer.
+
+---
+
+## Rules footprint
+
+`rules/GLOBAL_RULES.md` is loaded into every AI session, so keeping it short directly cuts fixed context overhead. Run `node scripts/rule-tokens.mjs` to inspect the current sizes (heuristic estimate: CJK ~1 char/token, non-CJK ~4 chars/token, LF-normalized):
+
+| File | Lang | Bytes (LF) | Chars | Est. tokens |
+|---|---|---:|---:|---:|
+| `rules/GLOBAL_RULES.md` | en (default) | 4429 | 4413 | 1104 |
+| `rules/GLOBAL_RULES.zh-CN.md` | zh-CN | 6913 | 3341 | 2165 |
+| `rules/LESSONS_STARTER.md` | en (default) | 6444 | 6440 | 1610 |
+| `rules/LESSONS_STARTER.zh-CN.md` | zh-CN | 6173 | 3345 | 1890 |
+
+Switching the default global rules to concise English (12 rules) cuts fixed per-session overhead by **35.9% in bytes** and **49.0% in estimated tokens** (~1,061 tokens saved per session vs. the `zh-CN` / `aaabb92` baseline). `LESSONS_STARTER.md` is consulted on demand rather than loaded on every prompt.
 
 ---
 
@@ -148,7 +167,7 @@ It must end with `[ALL PASSED]`. Everything runs in a temporary HOME with an iso
 1. **Open-source guard** — every file and path is scanned for structural leaks (Windows/macOS/Linux user-profile paths, IPv4 addresses, private-key headers, email addresses, token shapes) and, when present, for the terms in your local, git-ignored `.oss-denylist.local`.
 2. LF line endings for `install.sh` and every `.mjs`.
 3. Config validation and installer refusal of bad config.
-4. Installer: strict args, dry-run, double-install idempotency, upgrade overwrite, stale-file cleanup, backups, `CODEX_HOME`, Cursor `.mdc` without machine paths, uninstall rollback, and a full custom-config round trip (`id` + `prefix` renaming).
+4. Installer: strict args, `--lang` / config `language` precedence, dry-run, double-install idempotency, upgrade overwrite, stale-file cleanup, backups, `CODEX_HOME`, Cursor `.mdc` without machine paths, uninstall rollback, rule token budget, and a full custom-config round trip (`id` + `prefix` renaming).
 5. `git-guard`: ~70 commands × 2 protocols, real-repo push-target resolution, fail-safe cases, custom-config cases.
 6. Preflight: unborn repo, `hooksPath` variants, behind count, `FETCH_HEAD` age, detached HEAD, non-repo, custom config.
 
@@ -165,17 +184,18 @@ Without a local file the self-test still runs the generic shape checks and print
 ```text
 phaseleap/
 ├── phaseleap.config.json            # all tunables (see "Customising")
-├── rules/                          # GLOBAL_RULES.md (core rules), LESSONS_STARTER.md
+├── rules/                          # GLOBAL_RULES.md (.zh-CN.md), LESSONS_STARTER.md (.zh-CN.md)
 ├── hooks/
 │   ├── git-guard.mjs               # PreToolUse git safety hook (Claude Code + Antigravity protocols)
 │   ├── session-preflight.mjs       # SessionStart read-only preflight
 │   ├── phaseleap-config.mjs         # shared config loader / defaults / validation
-│   └── antigravity-plugin/         # Antigravity plugin template
+│   └── antigravity-plugin/         # Antigravity plugin template (AGENTS.md + AGENTS.zh-CN.md)
 ├── workflows/                      # commands/, agents/, skills/ (installed with the prefix)
 ├── guides/                         # worktrees, orchestration, independent review, model tiering
 ├── gate/                           # phaseleap-gate PR check runner (gate.mjs, lib/, platforms/, docker/, examples/)
 ├── scripts/
 │   ├── install-core.mjs            # install / upgrade / uninstall
+│   ├── rule-tokens.mjs             # rule byte & heuristic token footprint table
 │   └── verify-phaseleap.mjs         # self-test
 ├── install.ps1 / install.sh        # launchers
 └── .oss-denylist                   # comment-only template; real terms go in .oss-denylist.local (git-ignored)

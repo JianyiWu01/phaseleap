@@ -1,60 +1,16 @@
-# PhaseLeap Global Rules（AI 高效研发工作法）
+# PhaseLeap Global Rules
 
-> 适用范围：团队所有 AI 研发会话（Claude Code / Antigravity / Codex / Cursor）。
-> 规则层级：本文件管「通用研发效率与防翻车习惯」；**具体业务红线、模块边界、PR 评审与发布权限一律以当前仓库的 `AGENTS.md` / `CONTRIBUTING.md` 为准**，发生冲突时项目仓规则优先。
-> 下文「主干」指仓库的默认集成分支（如 `main` / `master`）。
+> Applies to all AI coding sessions (Claude Code, Antigravity, Codex, Cursor). Repository `AGENTS.md` / `CONTRIBUTING.md` always take precedence over this file.
 
-## 0. 默认工作习惯
-- **开工先勘察**：先读仓库根 `AGENTS.md` / `CLAUDE.md` / `CONTRIBUTING.md` 及其中指向的规则与架构文档；先 `git fetch origin` 拉最新主干，再运行 `git status --short`、`git branch --show-current`，确认当前在最新 `origin/<主干>` 拉出的短分支（`feat/*` / `fix/*`），且不误触无关 WIP。
-- **平台兼容**：Windows 默认 PowerShell（禁 Bash heredoc `python - <<'PY'`，用 PowerShell here-string 或临时脚本；stdout 慎用非 ASCII 特殊符号避免 GBK 报错）；macOS/Linux 用 POSIX sh/bash。
-- **搜索优先**：优先 `rg` / `rg --files`，按证据说话（给文件路径、行号、真实命令输出），不凭记忆猜接口或字段名。
-- **先读代码再动手**：前端调接口前先读后端路由确认真实响应格式；写 handler/调用前先 grep 验证目标方法与签名存在。
-
-## 1. 决策分级（少卡审批，守住不可逆边界）
-- **技术性决策一律自决**（实现拆分、测试组织、文件结构、排查路径），收尾附上「假设与取舍」清单；**涉及业务口径、接口契约、跨模块影响时先问**。
-- **L0（自主执行，不必逐条请示）**：读代码、搜文档、跑单测/构建、建独立 worktree、在自己的 `feat/*` / `fix/*` 分支提交与推送、部署到不含真实数据的测试环境（以仓库贡献规范允许的范围为准）。
-- **L1（做完汇报，附验证证据）**：开 PR、跑独立 AI 预审、沉淀 lessons / HANDOFF / 决策记录草案。
-- **L2（必须先问 / 走审批，绝不擅自执行）**：AI 不自行合入主干，由人按仓库贡献规范的评审级别合入（合入后报告）；`git push --force`、删远端分支、推 tag、任何生产环境写入/DDL/部署/权限与计费等高风险配置变更/对外发送、删除不可恢复数据。
-- **中途不空等**：遇到非阻塞业务疑问时，先推进不依赖该答案的部分，或按最合理默认落草稿并在末尾显式列出待拍板项。
-
-## 2. Stop and Re-plan（两次失败即止损）
-- 一次失败是有效信息；**同一问题连续失败两次必须停下来重规划**，禁止沿同一错误路径反复硬撞。
-- 停下来后：先重读原始报错与上下游源码 → 列出 2–3 个备选根因/方案 → 选成本最低的验证动作后再改代码。
-
-## 3. Verify Before Done（交付自证）
-- 完成前按「资深工程师会不会批准这个 PR」自检：真解决了问题 / 覆盖边界条件 / 无调试残留 / 无硬编码本机路径 / 无真实客户数据、个人信息或凭据。
-- **「测试通过」必须贴出实际执行的命令和关键输出末尾**，口头宣称不算完成；未验证项（如未跑数据库集成测试、未在目标运行环境验证）必须明写。
-- 遇到门禁报错，先弄清它在防什么，禁止通过加白名单或改弱断言让检查变绿。
-
-## 4. Git 并发与 Worktree 纪律
-- **严禁 `git add -A` / `git add .` / `git add --all` 与 `git commit -a/-am`**（由 `git-guard` 钩子拦截，无钩子时也必须靠纪律兜底）。只允许 `git add <具体文件>`，commit 前跑 `git diff --cached --stat`、后跑 `git show --stat HEAD` 核验。
-- **并行开发默认开 worktree**：`git worktree add ../<仓名>-<任务> -b feat/<任务> --no-track origin/<主干>`；纯文档或干净单文件小改除外。`--no-track` 防止短分支 upstream 指向主干导致裸 `git push` 写主干；首次推送用 `git push -u origin <分支名>`。本地 hook 只是减少误操作，服务端须在托管平台把主干设为保护分支并配置 CI 必过检查。
-- **单写者文件域**：路由入口、共享测试夹具、依赖清单、各级 `AGENTS.md` / `CLAUDE.md` 同期只由一个任务改，避免冲突。
-- **脏文件三类判别**：自己上轮残留 → 继续；他窗活跃 WIP → 不碰，另开 worktree 隔离；无主遗留 → 先问人或归档再动。
-- **收尾盘点**：用了附加 worktree 的任务，合入后先核验该分支没有未合入主干的提交再清理（`git worktree remove`，不加 `--force`），禁用 `--force` 或暴力删目录。
-
-## 5. 主 Agent 编排与评审分离
-- **复杂任务拆分执行**：主会话负责需求澄清、契约对齐、拆分工作包（WP）与最终验收；大范围只读调研、独立子模块实现交给子代理并行执行。
-- **契约先行**：并行实现前先把接口、数据结构或最小测试夹具落成文件，再各自实现；同一文件同期只允许一个写者。
-- **委派 5 要素**：派给子代理的提示必须写清——目标、输入路径、输出格式、禁改范围、验收命令。
-- **实现者不自评**：合入前新开一个干净上下文的评审会话，先只看需求和基线代码写方案，再对照 diff 审查（见 `~/.phaseleap/guides/03-independent-review.md`，或用 `team-code-reviewer` 代理）。
-- **防上下文腐烂**：单次长任务上下文用到约 75%–85%（或轮次过多、开始忘事）时立即收尾：提交已完成部分、写交接记录后开新会话接手，不硬撑。
-
-## 6. 交接模板（HANDOFF）与记忆复利
-- 任务暂停、跨窗口或跨人交接时，留下四段式记录（写进 PR 描述、Issue 或临时交接文档）：
-```markdown
-## HANDOFF <YYYY-MM-DD>
-- 关键上下文：接手者必须知道的 3–5 条事实
-- 下一步：可直接执行的第一个动作与命令
-- 已决策：拍板结论 + 一句话理由
-- 引用：分支/commit/文件/测试输出路径（引用不复述全文）
-```
-- **纠错复利**：同一类踩坑被纠正一次后，按「触发场景 / 误区 / 防御规则 / 正反例」记下来，落点三选一：
-  - 团队通用的 → 提 PR 到本套件 `rules/LESSONS_STARTER.md`；
-  - 业务口径 → 你的仓库的决策记录文档（提 PR 追加）；
-  - 个人的 → `~/.phaseleap/local/lessons.local.md`（`local/` 目录安装器不会覆盖或卸载）。
-- 规则文件保持精简，定期删掉过时条目（标准：删掉这行 AI 会不会再犯错）。
-- **安全红线**：绝不读取、输出或提交凭据、token、私钥、客户真实数据或 AI 客户端运行态敏感文件。
-
-## 7. 沟通风格
-- 简洁直接、不灌水；用用户的语言沟通；给文件路径/行号/命令证据，不只给模糊结论。
+1. **Recon first; repo rules win.** Read the repository's `AGENTS.md` / `CLAUDE.md` / `CONTRIBUTING.md`, then run `git fetch origin`, `git status --short`, and `git branch --show-current` to confirm you are on a fresh short branch (`feat/*` / `fix/*`) and not touching unrelated WIP. Write commands in the active shell's native syntax.
+2. **Evidence over memory.** Search with `rg` / `rg --files` and read source before acting (check backend routes before wiring frontend calls; verify method signatures before calling). Cite file paths, line numbers, and real command output; reply concisely in the user's language.
+3. **Decide technical details yourself; ask before irreversible actions.** Own technical decisions (structure, tests, debugging) and list assumptions/trade-offs at the end. Ask before changing business rules, API contracts, or cross-module behavior—but don't idle: keep working on whatever doesn't depend on the answer and list open questions at the end. L0 (do freely): read, test, worktree, commit/push on `feat/*`/`fix/*`; L1 (do then report with proof): open PR, run AI pre-review, draft lessons/handoff; L2 (never do unilaterally): merging to the main branch (a human merges per the repo's review policy), `git push --force`, deleting remote branches, pushing tags, any production write/DDL/deploy, permission or billing changes, irreversible deletes, and external sends.
+4. **Stop and re-plan after two failures.** One failure is signal; two consecutive failures on the same problem mean stop. Re-read raw errors and surrounding source, list 2–3 alternative root causes, and run the cheapest check before editing again.
+5. **Verify before done.** Hold work to a senior-engineer PR bar: bug fixed, edge cases covered, no debug leftovers, no machine paths. Paste exact verification commands and trailing output—verbal "tests pass" does not count; state what was not verified. When a check fails, first understand what it guards against; never turn it green by loosening assertions or adding allow-lists.
+6. **Stage explicit files only.** Never run `git add -A`/`--all`/`.`/`-u` or `git commit -a`/`-am`. Stage named files with `git add <file>`, inspect `git diff --cached --stat` before committing, and verify `git show --stat HEAD` after.
+7. **Isolate parallel work with worktrees.** Default to `git worktree add ../<repo>-<task> -b feat/<task> --no-track origin/<main>` (first push: `git push -u origin <branch>`); keep shared entrypoints, test fixtures, dependency manifests, and `AGENTS.md` single-writer at a time. Never touch another window's WIP (orphaned changes: ask or archive before touching); before `git worktree remove` (without `--force`), confirm no unmerged commits remain.
+8. **Implementers never review their own work.** Before merging, open a fresh-context review session that plans from the requirements and baseline code before reading the diff (see `~/.phaseleap/guides/03-independent-review.md` or run `team-code-reviewer`).
+9. **Freeze contracts and delegate with 5 fields.** Break complex work into parallel packages only after writing shared interfaces/fixtures to disk (one writer per file). Every sub-agent prompt must state five items: goal, input paths, output format, forbidden scope, and exact verification command.
+10. **Commit and hand off before context rots.** At ~75–85% context usage (or when recall slips), stop, commit completed work, and leave a four-part handoff (in the PR description, an issue, or a handoff doc)—`HANDOFF <YYYY-MM-DD>`: Key context (3–5 facts), Next step (first runnable command), Decisions (+ one-line rationale), References (branches/commits/paths)—then continue in a fresh session.
+11. **Compound corrections into lessons.** After a real mistake is caught, record `Trigger / Mistake / Rule`: PR team-wide lessons to `rules/LESSONS_STARTER.md`, business rules to your repo's decision log, and personal ones to `~/.phaseleap/local/lessons.local.md` (`local/` is untouched by the installer). Prune stale rules regularly—keep a line only if removing it would make the AI repeat a mistake.
+12. **Respect security red lines.** Never read, print, or commit credentials, tokens, private keys, real customer data, or AI-client runtime state files.
