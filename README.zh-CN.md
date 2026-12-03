@@ -152,7 +152,7 @@ bash install.sh --client all --lang zh-CN
 | `rules/LESSONS_STARTER.md` | en (默认) | 6444 | 6440 | 1610 |
 | `rules/LESSONS_STARTER.zh-CN.md` | zh-CN | 6173 | 3345 | 1890 |
 
-默认全局规则切换为英文精简版（12 条）后，单次会话固定开销**字节数下降 35.9%**、**估算 token 下降 49.0%**（相对 `zh-CN` / `aaabb92` 基线每次会话约省 1,061 token）。`LESSONS_STARTER.md` 按需查阅，不随每次会话常驻上下文。
+默认全局规则切换为英文精简版（12 条）后，单次会话固定开销**字节数下降 28.7%**、**估算 token 下降 43.3%**（相对 `zh-CN` / `aaabb92` 基线每次会话约省 937 token；最新数字以 `node scripts/rule-tokens.mjs` 为准）。`LESSONS_STARTER.md` 按需查阅，不随每次会话常驻上下文。
 
 ---
 

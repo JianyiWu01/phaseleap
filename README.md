@@ -152,7 +152,7 @@ Other options:
 | `rules/LESSONS_STARTER.md` | en (default) | 6444 | 6440 | 1610 |
 | `rules/LESSONS_STARTER.zh-CN.md` | zh-CN | 6173 | 3345 | 1890 |
 
-Switching the default global rules to concise English (12 rules) cuts fixed per-session overhead by **35.9% in bytes** and **49.0% in estimated tokens** (~1,061 tokens saved per session vs. the `zh-CN` / `aaabb92` baseline). `LESSONS_STARTER.md` is consulted on demand rather than loaded on every prompt.
+Switching the default global rules to concise English (12 rules) cuts fixed per-session overhead by **28.7% in bytes** and **43.3% in estimated tokens** (~937 tokens saved per session vs. the `zh-CN` / `aaabb92` baseline; re-run `node scripts/rule-tokens.mjs` for current numbers). `LESSONS_STARTER.md` is consulted on demand rather than loaded on every prompt.
 
 ---
 
